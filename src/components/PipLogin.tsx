@@ -97,7 +97,7 @@ interface PipLoginProps {
 export function PipLogin({ onReplayIntro }: PipLoginProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
-  const [authView, setAuthView] = useState<AuthView>("google");
+  const [authView] = useState<AuthView>("email");
   const [live, setLive] = useState(true);
   const [mode, setMode] = useState<AuthMode>("signin");
   const [email, setEmail] = useState("");
@@ -113,7 +113,7 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
   // Refs synced for rAF loop without restarting effect
   const stateRef = useRef({
     live: true,
-    authView: "google" as AuthView,
+    authView: "email" as AuthView,
     email: "",
     password: "",
     focused: "none" as "none" | "email" | "password",
@@ -383,7 +383,11 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
       }
     };
 
-    demoRender(reduced && !REC ? 11.5 : 0);
+    if (REC) {
+      demoRender(0);
+    } else {
+      renderLive(performance.now() / 1000);
+    }
     window.__ready = fontsIn().then(() => {
       if (disposed) return true;
       if (!REC) {
@@ -527,233 +531,146 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
           </div>
 
           {/* Card */}
-          <form
-            className={s.card}
-            onSubmit={authView === "google" ? (e) => { e.preventDefault(); void handleGoogle(); } : handleSubmit}
-            noValidate
-          >
+          <form className={s.card} onSubmit={handleSubmit} noValidate>
             <div className={s.capRow}>
               <div className={s.cap}>{TEXT.cap}</div>
-              {authView === "email" && live && (
-                <div className={s.modeTabs}>
-                  <button
-                    type="button"
-                    className={`${s.modeBtn} ${mode === "signin" ? s.modeBtnActive : ""}`}
-                    onClick={() => {
-                      setMode("signin");
-                      setErrorMsg(null);
-                      setNoticeMsg(null);
-                    }}
-                  >
-                    Sign in
-                  </button>
-                  <button
-                    type="button"
-                    className={`${s.modeBtn} ${mode === "signup" ? s.modeBtnActive : ""}`}
-                    onClick={() => {
-                      setMode("signup");
-                      setErrorMsg(null);
-                      setNoticeMsg(null);
-                    }}
-                  >
-                    Create account
-                  </button>
-                </div>
-              )}
+              <div className={s.modeTabs}>
+                <button
+                  type="button"
+                  className={`${s.modeBtn} ${mode === "signin" ? s.modeBtnActive : ""}`}
+                  onClick={() => {
+                    setMode("signin");
+                    setErrorMsg(null);
+                    setNoticeMsg(null);
+                  }}
+                >
+                  Sign in
+                </button>
+                <button
+                  type="button"
+                  className={`${s.modeBtn} ${mode === "signup" ? s.modeBtnActive : ""}`}
+                  onClick={() => {
+                    setMode("signup");
+                    setErrorMsg(null);
+                    setNoticeMsg(null);
+                  }}
+                >
+                  Create account
+                </button>
+              </div>
             </div>
             <h1 className={s.title}>
-              {authView === "google"
+              {mode === "signin"
                 ? TEXT.title
-                : mode === "signin"
-                  ? TEXT.title
-                  : mode === "signup"
-                    ? "Create account"
-                    : "Reset password"}
+                : mode === "signup"
+                  ? "Create account"
+                  : "Reset password"}
             </h1>
 
-            {authView === "google" ? (
-              <>
-                <div className={s.googleIntro}>
-                  <p>
-                    Sign in with your Google account to access your NEXOPS pipeline memory, risk ledger, and saved problem analyses.
-                  </p>
-                  <div className={s.googleNote}>
-                    <GoogleIcon size={13} />
-                    <span>Secured by Firebase Google Sign-In</span>
-                  </div>
-                </div>
+            {/* Email field */}
+            <div
+              className={`${s.field} ${s.fieldEmail} ${focusedField === "email" ? s.focused : ""}`}
+              data-part="emailField"
+            >
+              <span className={s.label}>{TEXT.email}</span>
+              <input
+                type="email"
+                autoComplete="email"
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  stateRef.current.typingAt = performance.now() / 1000;
+                  stateRef.current.lastInputAt = performance.now() / 1000;
+                  if (errorMsg) setErrorMsg(null);
+                }}
+                onFocus={() => setFocusedField("email")}
+                onBlur={() => setFocusedField("none")}
+                placeholder="you@example.com"
+                className={s.realInput}
+              />
+              <span className={s.error} data-part="error">
+                {TEXT.error}
+              </span>
+            </div>
 
-                <button
-                  type="submit"
-                  disabled={submitting || googleBusy}
-                  className={s.button}
-                  data-part="button"
-                  onMouseEnter={() => setHoverBtn(true)}
-                  onMouseLeave={() => setHoverBtn(false)}
-                >
-                  <span className={s.buttonLabel} data-part="label">
-                    <GoogleIcon size={18} />
-                    <span>Continue with Google</span>
-                  </span>
-                  <span className={s.buttonLabel} data-part="label">
-                    <i className={s.spinner} data-part="spinner" /> Connecting to Google
-                  </span>
-                  <span className={s.buttonLabel} data-part="label">
-                    {TEXT.welcome}
-                  </span>
-                </button>
-              </>
+            {/* Password field */}
+            {mode !== "reset" ? (
+              <div
+                className={`${s.field} ${s.fieldPassword} ${focusedField === "password" ? s.focused : ""}`}
+                data-part="passwordField"
+              >
+                <span className={s.label}>{TEXT.password}</span>
+                <input
+                  type="password"
+                  autoComplete={mode === "signup" ? "new-password" : "current-password"}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    stateRef.current.typingAt = performance.now() / 1000;
+                    stateRef.current.lastInputAt = performance.now() / 1000;
+                    if (errorMsg) setErrorMsg(null);
+                  }}
+                  onFocus={() => setFocusedField("password")}
+                  onBlur={() => setFocusedField("none")}
+                  placeholder="Enter password"
+                  className={`${s.realInput} ${s.realInputPwd}`}
+                />
+              </div>
             ) : (
-              <>
-                {/* Email field */}
-                <div
-                  className={`${s.field} ${s.fieldEmail} ${focusedField === "email" ? s.focused : ""}`}
-                  data-part="emailField"
-                >
-                  <span className={s.label}>{TEXT.email}</span>
-                  {live ? (
-                    <input
-                      type="email"
-                      autoComplete="email"
-                      value={email}
-                      onChange={(e) => {
-                        setEmail(e.target.value);
-                        stateRef.current.typingAt = performance.now() / 1000;
-                        stateRef.current.lastInputAt = performance.now() / 1000;
-                        if (errorMsg) setErrorMsg(null);
-                      }}
-                      onFocus={() => setFocusedField("email")}
-                      onBlur={() => {
-                        setFocusedField("none");
-                        if (email.trim() && !EMAIL_OK.test(email.trim())) {
-                          stateRef.current.errAt = performance.now() / 1000;
-                        }
-                      }}
-                      placeholder="you@company.com"
-                      className={s.realInput}
-                    />
-                  ) : (
-                    <>
-                      <span className={s.value} data-part="emailValue" />
-                      <span className={s.caret} data-part="emailCaret" />
-                    </>
-                  )}
-                  <span className={s.error} data-part="error">
-                    {TEXT.error}
-                  </span>
-                </div>
-
-                {/* Password field */}
-                {mode !== "reset" ? (
-                  <div
-                    className={`${s.field} ${s.fieldPassword} ${focusedField === "password" ? s.focused : ""}`}
-                    data-part="passwordField"
-                  >
-                    <span className={s.label}>{TEXT.password}</span>
-                    {live ? (
-                      <input
-                        type="password"
-                        autoComplete={mode === "signup" ? "new-password" : "current-password"}
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          stateRef.current.typingAt = performance.now() / 1000;
-                          stateRef.current.lastInputAt = performance.now() / 1000;
-                          if (errorMsg) setErrorMsg(null);
-                        }}
-                        onFocus={() => setFocusedField("password")}
-                        onBlur={() => setFocusedField("none")}
-                        placeholder="Enter password"
-                        className={`${s.realInput} ${s.realInputPwd}`}
-                      />
-                    ) : (
-                      <>
-                        <span className={s.dots} data-part="passwordValue" />
-                        <span className={s.caret} data-part="passwordCaret" />
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className={s.resetHint}>
-                    Enter your account email and we will send a Firebase password recovery link.
-                  </div>
-                )}
-
-                {/* Submit button */}
-                <button
-                  type="submit"
-                  disabled={submitting || googleBusy}
-                  className={s.button}
-                  data-part="button"
-                  onMouseEnter={() => setHoverBtn(true)}
-                  onMouseLeave={() => setHoverBtn(false)}
-                >
-                  <span className={s.buttonLabel} data-part="label">
-                    {primaryLabel}
-                  </span>
-                  <span className={s.buttonLabel} data-part="label">
-                    <i className={s.spinner} data-part="spinner" /> {TEXT.checking}
-                  </span>
-                  <span className={s.buttonLabel} data-part="label">
-                    {TEXT.welcome}
-                  </span>
-                </button>
-              </>
+              <div className={s.resetHint}>
+                Enter your account email and we will send a Firebase password recovery link.
+              </div>
             )}
-          </form>
 
-          {/* Subtle utility row below the Pip card */}
-          <div className={`${s.subRow} ${authView === "google" ? s.subRowCenter : ""}`}>
-            {authView === "email" && (
+            {/* Side-by-side Email/Password + Google Sign-In buttons */}
+            <div className={s.actionRow}>
+              <button
+                type="submit"
+                disabled={submitting || googleBusy}
+                className={s.button}
+                data-part="button"
+                onMouseEnter={() => setHoverBtn(true)}
+                onMouseLeave={() => setHoverBtn(false)}
+              >
+                <span className={s.buttonLabel} data-part="label">
+                  {primaryLabel}
+                </span>
+                <span className={s.buttonLabel} data-part="label">
+                  <i className={s.spinner} data-part="spinner" /> {TEXT.checking}
+                </span>
+                <span className={s.buttonLabel} data-part="label">
+                  {TEXT.welcome}
+                </span>
+              </button>
+
               <button
                 type="button"
                 disabled={submitting || googleBusy}
-                onClick={handleGoogle}
-                className={s.googleBtn}
+                onClick={() => void handleGoogle()}
+                onMouseEnter={() => setHoverBtn(true)}
+                onMouseLeave={() => setHoverBtn(false)}
+                className={s.googleCardBtn}
               >
-                <GoogleIcon size={16} />
-                <span>{googleBusy ? "Connecting..." : "Continue with Google"}</span>
+                {googleBusy ? <i className={s.spinnerDark} /> : <GoogleIcon size={18} />}
+                <span>{googleBusy ? "Connecting…" : "Continue with Google"}</span>
               </button>
-            )}
+            </div>
+          </form>
 
+          {/* Subtle utility row below the Pip card */}
+          <div className={`${s.subRow} ${s.subRowCenter}`}>
             <div className={s.subLinks}>
               <button
                 type="button"
                 className={s.subBtn}
                 onClick={() => {
-                  setLive(true);
-                  stateRef.current.live = true;
+                  setMode(mode === "reset" ? "signin" : "reset");
                   setErrorMsg(null);
                   setNoticeMsg(null);
-                  setFocusedField("none");
-                  if (authView === "google") {
-                    setAuthView("email");
-                    setMode("signin");
-                  } else {
-                    setAuthView("google");
-                  }
                 }}
               >
-                {authView === "google" ? "Use email & password" : "Back to Google sign-in"}
+                {mode === "reset" ? "Back to sign in" : "Forgot password?"}
               </button>
-              {authView === "email" && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    className={s.subBtn}
-                    onClick={() => {
-                      setLive(true);
-                      stateRef.current.live = true;
-                      setMode(mode === "reset" ? "signin" : "reset");
-                      setErrorMsg(null);
-                      setNoticeMsg(null);
-                    }}
-                  >
-                    {mode === "reset" ? "Back to sign in" : "Forgot password?"}
-                  </button>
-                </>
-              )}
               <span aria-hidden="true">·</span>
               <button type="button" className={s.subBtn} onClick={onReplayIntro}>
                 Replay intro

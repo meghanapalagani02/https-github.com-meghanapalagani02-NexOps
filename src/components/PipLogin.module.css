@@ -433,11 +433,21 @@
   color: #55524c;
 }
 
-.button {
+.actionRow {
   position: absolute;
   left: 44px;
   right: 44px;
   top: 288px;
+  height: 56px;
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+}
+
+.button {
+  position: relative;
+  flex: 1;
+  min-width: 0;
   height: 56px;
   border-radius: 28px;
   background: #151515;
@@ -445,7 +455,7 @@
   border: 0;
   cursor: pointer;
   font-family: "Geist", sans-serif;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 500;
   display: flex;
   align-items: center;
@@ -462,6 +472,37 @@
   cursor: default;
 }
 
+.googleCardBtn {
+  flex: 1;
+  min-width: 0;
+  height: 56px;
+  border-radius: 28px;
+  background: #fff;
+  color: #151515;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  font-family: "Geist", sans-serif;
+  font-size: 15px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  white-space: nowrap;
+  padding: 0 18px;
+  transition: background 0.2s, border-color 0.2s, transform 0.14s;
+}
+
+.googleCardBtn:hover:not(:disabled) {
+  background: #f6f4f0;
+  border-color: rgba(0, 0, 0, 0.26);
+}
+
+.googleCardBtn:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
 .buttonLabel {
   position: absolute;
   white-space: nowrap;
@@ -476,6 +517,22 @@
   border-radius: 50%;
   border: 2px solid rgba(255, 255, 255, 0.25);
   border-top-color: #fff;
+}
+
+.spinnerDark {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid rgba(21, 21, 21, 0.2);
+  border-top-color: #151515;
+  animation: pipSpin 0.7s linear infinite;
+}
+
+@keyframes pipSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* ---------- below-card actions (Google SSO + Replay intro + feedback) ---------- */
