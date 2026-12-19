@@ -1,0 +1,36 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get, create, update: if request.auth != null && request.auth.uid == userId;
+      allow list, delete: if false;
+
+      match /deployments/{deploymentId} {
+        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
+
+      match /incidents/{incidentId} {
+        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
+
+      match /memoryLogs/{memoryLogId} {
+        allow get, list, create, delete: if request.auth != null && request.auth.uid == userId;
+        allow update: if false;
+      }
+
+      match /agentMessages/{messageId} {
+        allow get, list, create, delete: if request.auth != null && request.auth.uid == userId;
+        allow update: if false;
+      }
+
+      match /problemAnalyses/{analysisId} {
+        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "NEXOPS",
+  "description": "Intelligent DevOps Pipeline Agent that remembers deployment failures via Hindsight, predicts pre-deployment risks, and recommends preventive actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

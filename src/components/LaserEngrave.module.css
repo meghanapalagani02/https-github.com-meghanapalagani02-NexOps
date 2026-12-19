@@ -1,0 +1,38 @@
+/* Full-viewport fixed backdrop for the Laser Engrave intro overlay */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  overflow: hidden;
+  background: #060608;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* The 1920 × 1080 stage, centred by the overlay's flexbox and scaled down to fit by the engine */
+.stage {
+  position: relative;
+  flex: none;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: #060608;
+  transform-origin: center;
+}
+
+/* The whole piece: one canvas at the device's pixel ratio (1 to 2), drawn by render(t) */
+.canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1920px;
+  height: 1080px;
+}
+

@@ -1,0 +1,542 @@
+/* Full-viewport warm light-grey backdrop matching Pip Login verbatim */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  overflow: hidden;
+  background: #e6e4df;
+}
+
+/* The 1080² stage, centred in the window and scaled by the engine; the scene inside it is zoomed 1.18. */
+.stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1080px;
+  height: 1080px;
+  margin: -540px 0 0 -540px;
+  overflow: hidden;
+  font-family: "Geist", "Inter Variable", system-ui, sans-serif;
+  color: #151515;
+  background: radial-gradient(ellipse at 50% 40%, #efeee9 0%, #e3e1db 70%, #dad7d0 100%);
+  user-select: none;
+}
+
+.scene {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1080px;
+  height: 1080px;
+  transform-origin: 540px 560px;
+  transform: translateY(-20px) scale(1.18);
+}
+
+/* ---------- Pip ---------- */
+.pip {
+  position: absolute;
+  left: 640px;
+  top: 292px;
+  width: 200px;
+  height: 190px;
+  transform-origin: 100px 190px;
+  pointer-events: none;
+}
+
+.antenna {
+  position: absolute;
+  left: 96px;
+  top: -32px;
+  width: 8px;
+  height: 38px;
+  transform-origin: 4px 38px;
+}
+
+.stem {
+  position: absolute;
+  left: 2px;
+  top: 6px;
+  width: 4px;
+  height: 34px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #c9c5bc, #e4e1da 50%, #bdb8ae);
+}
+
+.ball {
+  position: absolute;
+  left: -7px;
+  top: -10px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 30%, #fff 0 18%, #eeebe5 46%, #c8c3b9 100%);
+}
+
+.glow {
+  position: absolute;
+  left: -7px;
+  top: -10px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 36% 32%, #f2fff9 0 16%, #8ff0c2 52%, #3fbf86 100%);
+  opacity: 0;
+}
+
+.halo {
+  position: absolute;
+  left: -23px;
+  top: -26px;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(143, 240, 194, 0.55), rgba(143, 240, 194, 0) 70%);
+  opacity: 0;
+}
+
+.ear {
+  position: absolute;
+  top: 54px;
+  width: 22px;
+  height: 60px;
+  border-radius: 11px;
+  background: linear-gradient(90deg, #cfcbc2 0%, #ebe8e2 55%, #f6f4f0 100%);
+}
+
+.earLeft {
+  left: -12px;
+}
+
+.earRight {
+  right: -12px;
+  transform: scaleX(-1);
+}
+
+.earSlot {
+  position: absolute;
+  left: 6px;
+  top: 24px;
+  width: 6px;
+  height: 12px;
+  border-radius: 3px;
+  background: #bfbab0;
+}
+
+.earLight {
+  position: absolute;
+  left: 6px;
+  top: 24px;
+  width: 6px;
+  height: 12px;
+  border-radius: 3px;
+  background: #8ff0c2;
+  opacity: 0;
+}
+
+.head {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 200px;
+  height: 172px;
+  border-radius: 74px;
+  background: radial-gradient(140% 120% at 30% 16%, #ffffff 0%, #f4f2ee 36%, #e2dfd8 78%, #d3cfc6 100%);
+  box-shadow:
+    inset -12px -16px 28px rgba(70, 60, 40, 0.12),
+    inset 10px 12px 20px rgba(255, 255, 255, 0.95),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.04);
+}
+
+.spec {
+  position: absolute;
+  left: 30px;
+  top: 10px;
+  width: 84px;
+  height: 22px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0) 70%);
+  filter: blur(2px);
+}
+
+.bezel {
+  position: absolute;
+  left: 14px;
+  top: 16px;
+  width: 172px;
+  height: 132px;
+  border-radius: 56px;
+  background: linear-gradient(160deg, #2a2b2e, #111214 60%, #1c1d20);
+}
+
+.screen {
+  position: absolute;
+  left: 18px;
+  top: 20px;
+  width: 164px;
+  height: 124px;
+  border-radius: 52px;
+  background: radial-gradient(120% 120% at 50% 40%, #121316 0%, #0a0a0b 70%);
+  overflow: hidden;
+}
+
+.led,
+.ledGlow {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 164px;
+  height: 124px;
+}
+
+.ledGlow {
+  filter: blur(4px);
+  opacity: 0.75;
+}
+
+.glass {
+  position: absolute;
+  inset: 0;
+  border-radius: 52px;
+  background:
+    radial-gradient(120% 80% at 30% -10%, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 45%),
+    linear-gradient(0deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0) 30%);
+}
+
+.arc {
+  position: absolute;
+  left: 22px;
+  top: 8px;
+  width: 96px;
+  height: 30px;
+  border-radius: 50%;
+  border-top: 2px solid rgba(255, 255, 255, 0.18);
+  transform: rotate(-8deg);
+}
+
+.hand {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 48px;
+  height: 32px;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.palm {
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  background: radial-gradient(130% 130% at 30% 18%, #ffffff 0%, #f0eee9 45%, #d8d4cb 100%);
+  box-shadow:
+    inset -3px -5px 9px rgba(70, 60, 40, 0.13),
+    inset 3px 3px 6px rgba(255, 255, 255, 0.9);
+}
+
+.finger {
+  position: absolute;
+  top: 4px;
+  width: 1.5px;
+  height: 10px;
+  border-radius: 1px;
+  background: rgba(0, 0, 0, 0.1);
+}
+
+/* ---------- the card ---------- */
+.card {
+  position: absolute;
+  left: 200px;
+  top: 430px;
+  width: 680px;
+  height: 388px;
+  border-radius: 32px;
+  background: #fbfaf8;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 44px;
+}
+
+.capRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cap {
+  font-family: "Geist Mono", monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: #8a877f;
+}
+
+.modeTabs {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-family: "Geist", sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  color: #8a877f;
+}
+
+.modeBtn {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: #8a877f;
+  font: inherit;
+  transition: color 0.2s;
+}
+
+.modeBtn:hover,
+.modeBtnActive {
+  color: #151515;
+}
+
+.title {
+  font-family: "Geist", sans-serif;
+  font-size: 40px;
+  font-weight: 500;
+  letter-spacing: -1.2px;
+  line-height: 1.1;
+  color: #151515;
+  margin-top: 12px;
+}
+
+.field {
+  position: absolute;
+  left: 44px;
+  right: 44px;
+  height: 56px;
+  border-radius: 28px;
+  background: #f1efeb;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  display: flex;
+  align-items: center;
+  padding: 0 22px;
+  font-size: 17px;
+  color: #9a978f;
+  transition: border-color 0.2s, background 0.2s;
+}
+
+.fieldEmail {
+  top: 144px;
+}
+
+.fieldPassword {
+  top: 212px;
+}
+
+.field.focused {
+  border-color: #151515;
+  background: #fff;
+}
+
+.label {
+  width: 96px;
+  flex: none;
+  font-size: 14px;
+  color: #8a877f;
+}
+
+.value {
+  color: #151515;
+  font-size: 17px;
+}
+
+.dots {
+  letter-spacing: 4px;
+  font-size: 20px;
+  color: #151515;
+}
+
+.realInput {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  outline: none;
+  font-family: "Geist", sans-serif;
+  font-size: 17px;
+  color: #151515;
+  user-select: text;
+}
+
+.realInput::placeholder {
+  color: #9a978f;
+}
+
+.realInputPwd {
+  letter-spacing: 3px;
+}
+
+.realInputPwd::placeholder {
+  letter-spacing: 0;
+}
+
+.caret {
+  display: inline-block;
+  width: 2px;
+  height: 22px;
+  background: #151515;
+  margin-left: 1px;
+  vertical-align: middle;
+  opacity: 0;
+}
+
+.error {
+  position: absolute;
+  right: 22px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #d93f44;
+  opacity: 0;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.resetHint {
+  font-size: 13px;
+  color: #8a877f;
+  position: absolute;
+  left: 44px;
+  right: 44px;
+  top: 224px;
+}
+
+.button {
+  position: absolute;
+  left: 44px;
+  right: 44px;
+  top: 288px;
+  height: 56px;
+  border-radius: 28px;
+  background: #151515;
+  color: #fff;
+  border: 0;
+  cursor: pointer;
+  font-family: "Geist", sans-serif;
+  font-size: 17px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  transition: background 0.2s, transform 0.14s;
+}
+
+.button:hover:not(:disabled) {
+  background: #2b2b2b;
+}
+
+.button:disabled {
+  cursor: default;
+}
+
+.buttonLabel {
+  position: absolute;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: #fff;
+}
+
+/* ---------- below-card actions (Google SSO + Replay intro + feedback) ---------- */
+.subRow {
+  position: absolute;
+  left: 200px;
+  top: 836px;
+  width: 680px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-family: "Geist", sans-serif;
+  font-size: 13px;
+  color: #8a877f;
+}
+
+.googleBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #fbfaf8;
+  color: #151515;
+  font-family: "Geist", sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.googleBtn:hover:not(:disabled) {
+  background: #fff;
+  border-color: rgba(0, 0, 0, 0.22);
+}
+
+.subLinks {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.subBtn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: #6b6861;
+  cursor: pointer;
+  transition: color 0.2s;
+}
+
+.subBtn:hover {
+  color: #151515;
+}
+
+.feedback {
+  position: absolute;
+  left: 200px;
+  top: 892px;
+  width: 680px;
+  text-align: center;
+  font-family: "Geist", sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #d93f44;
+  user-select: text;
+}
+
+.feedbackOk {
+  color: #2f7d57;
+}
+
+/* ---------- the cursor ---------- */
+.cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 30px;
+  height: 30px;
+  z-index: 20;
+  pointer-events: none;
+}
+
+.cursor svg {
+  overflow: visible;
+  transform-origin: 4px 4px;
+}

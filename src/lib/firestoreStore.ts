@@ -1,0 +1,656 @@
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { buildSyntheticDemoData } from './demoData.ts';
+import type {
+  AgentChatMessage,
+  DeploymentRecord,
+  GroqModelId,
+  IncidentRecord,
+  MemoryLogRecord,
+  ProblemAnalysisRecord,
+} from '../../shared/types.ts';
+
+function toIso(val: unknown): string {
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof val === 'string') return val;
+  return new Date().toISOString();
+}
+
+export interface UserProfileData {
+  uid: string;
+  email: string;
+  displayName?: string;
+  workspaceMode: 'demo' | 'live';
+  demoSeeded: boolean;
+  preferredGroqModel: GroqModelId;
+  hindsightBankId: string;
+}
+
+export async function ensureUserProfile(
+  uid: string,
+  email: string,
+  displayName?: string
+): Promise<UserProfileData> {
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const d = snap.data();
+      return {
+        uid,
+        email: String(d.email || email),
+        displayName: d.displayName ? String(d.displayName) : displayName,
+        workspaceMode: d.workspaceMode === 'live' ? 'live' : 'demo',
+        demoSeeded: Boolean(d.demoSeeded),
+        preferredGroqModel:
+          d.preferredGroqModel === 'qwen/qwen3-32b' ? 'qwen/qwen3-32b' : 'openai/gpt-oss-120b',
+        hindsightBankId:
+          typeof d.hindsightBankId === 'string' && d.hindsightBankId.length >= 3
+            ? d.hindsightBankId
+            : 'nexops-pipeline-agent',
+      };
+    }
+
+    const profile: UserProfileData = {
+      uid,
+      email: email.slice(0, 320),
+      displayName: (displayName || email.split('@')[0] || 'Engineer').slice(0, 120),
+      workspaceMode: 'demo',
+      demoSeeded: false,
+      preferredGroqModel: 'openai/gpt-oss-120b',
+      hindsightBankId: 'nexops-pipeline-agent',
+    };
+
+    await setDoc(ref, {
+      ...profile,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return profile;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateUserPreferences(
+  uid: string,
+  updates: Partial<Pick<UserProfileData, 'preferredGroqModel' | 'hindsightBankId' | 'workspaceMode' | 'demoSeeded'>>
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadDeployments(uid: string): Promise<DeploymentRecord[]> {
+  const path = `users/${uid}/deployments`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        service: String(data.service || ''),
+        version: String(data.version || ''),
+        environment: (data.environment || 'production') as DeploymentRecord['environment'],
+        status: (data.status || 'planned') as DeploymentRecord['status'],
+        infraChanges: data.infraChanges ? String(data.infraChanges) : undefined,
+        configChanges: data.configChanges ? String(data.configChanges) : undefined,
+        summary: data.summary ? String(data.summary) : undefined,
+        failureLog: data.failureLog ? String(data.failureLog) : undefined,
+        errorMessage: data.errorMessage ? String(data.errorMessage) : undefined,
+        rootCause: data.rootCause ? String(data.rootCause) : undefined,
+        resolution: data.resolution ? String(data.resolution) : undefined,
+        preventiveActions: Array.isArray(data.preventiveActions) ? data.preventiveActions : undefined,
+        stages: Array.isArray(data.stages) ? data.stages : undefined,
+        riskScore: typeof data.riskScore === 'number' ? data.riskScore : undefined,
+        riskLevel: data.riskLevel as DeploymentRecord['riskLevel'],
+        isSynthetic: Boolean(data.isSynthetic),
+        retainedInHindsight: Boolean(data.retainedInHindsight),
+        hindsightDocumentId: data.hindsightDocumentId ? String(data.hindsightDocumentId) : undefined,
+        deployedBy: data.deployedBy ? String(data.deployedBy) : undefined,
+        createdAtIso: toIso(data.createdAt),
+        updatedAtIso: toIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createDeployment(
+  uid: string,
+  payload: Omit<DeploymentRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/deployments`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      service: payload.service.trim().slice(0, 100),
+      version: payload.version.trim().slice(0, 64),
+      environment: payload.environment,
+      status: payload.status,
+      isSynthetic: Boolean(payload.isSynthetic),
+      retainedInHindsight: Boolean(payload.retainedInHindsight),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.infraChanges) clean.infraChanges = payload.infraChanges.slice(0, 2000);
+    if (payload.configChanges) clean.configChanges = payload.configChanges.slice(0, 2000);
+    if (payload.summary) clean.summary = payload.summary.slice(0, 500);
+    if (payload.failureLog) clean.failureLog = payload.failureLog.slice(0, 8000);
+    if (payload.errorMessage) clean.errorMessage = payload.errorMessage.slice(0, 1000);
+    if (payload.rootCause) clean.rootCause = payload.rootCause.slice(0, 2000);
+    if (payload.resolution) clean.resolution = payload.resolution.slice(0, 2000);
+    if (payload.preventiveActions?.length) clean.preventiveActions = payload.preventiveActions.slice(0, 10);
+    if (payload.stages?.length) clean.stages = payload.stages.slice(0, 6);
+    if (typeof payload.riskScore === 'number') clean.riskScore = Math.max(0, Math.min(100, payload.riskScore));
+    if (payload.riskLevel) clean.riskLevel = payload.riskLevel;
+    if (payload.hindsightDocumentId) clean.hindsightDocumentId = payload.hindsightDocumentId.slice(0, 128);
+    if (payload.deployedBy) clean.deployedBy = payload.deployedBy.slice(0, 120);
+
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateDeployment(
+  uid: string,
+  id: string,
+  updates: Partial<DeploymentRecord>
+): Promise<void> {
+  const path = `users/${uid}/deployments/${id}`;
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    const allowed: Array<keyof DeploymentRecord> = [
+      'status',
+      'stages',
+      'failureLog',
+      'errorMessage',
+      'rootCause',
+      'resolution',
+      'preventiveActions',
+      'riskScore',
+      'riskLevel',
+      'retainedInHindsight',
+      'hindsightDocumentId',
+      'infraChanges',
+      'configChanges',
+      'summary',
+    ];
+    for (const key of allowed) {
+      if (updates[key] !== undefined) {
+        clean[key] = updates[key];
+      }
+    }
+    await updateDoc(doc(db, path), clean);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadIncidents(uid: string): Promise<IncidentRecord[]> {
+  const path = `users/${uid}/incidents`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        deploymentId: data.deploymentId ? String(data.deploymentId) : undefined,
+        service: String(data.service || ''),
+        version: data.version ? String(data.version) : undefined,
+        environment: (data.environment || 'production') as IncidentRecord['environment'],
+        severity: (data.severity || 'medium') as IncidentRecord['severity'],
+        title: String(data.title || ''),
+        errorSummary: data.errorSummary ? String(data.errorSummary) : undefined,
+        rootCause: data.rootCause ? String(data.rootCause) : undefined,
+        resolution: data.resolution ? String(data.resolution) : undefined,
+        lessonsLearned: data.lessonsLearned ? String(data.lessonsLearned) : undefined,
+        affectedServices: Array.isArray(data.affectedServices) ? data.affectedServices : undefined,
+        timeline: Array.isArray(data.timeline) ? data.timeline : undefined,
+        evidence: data.evidence ? String(data.evidence) : undefined,
+        isSynthetic: Boolean(data.isSynthetic),
+        retainedInHindsight: Boolean(data.retainedInHindsight),
+        hindsightDocumentId: data.hindsightDocumentId ? String(data.hindsightDocumentId) : undefined,
+        createdAtIso: toIso(data.createdAt),
+        updatedAtIso: toIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createIncident(
+  uid: string,
+  payload: Omit<IncidentRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/incidents`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      service: payload.service.trim().slice(0, 100),
+      environment: payload.environment,
+      severity: payload.severity,
+      title: payload.title.trim().slice(0, 200),
+      isSynthetic: Boolean(payload.isSynthetic),
+      retainedInHindsight: Boolean(payload.retainedInHindsight),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.deploymentId) clean.deploymentId = payload.deploymentId.slice(0, 128);
+    if (payload.version) clean.version = payload.version.slice(0, 64);
+    if (payload.errorSummary) clean.errorSummary = payload.errorSummary.slice(0, 1500);
+    if (payload.rootCause) clean.rootCause = payload.rootCause.slice(0, 2000);
+    if (payload.resolution) clean.resolution = payload.resolution.slice(0, 2000);
+    if (payload.lessonsLearned) clean.lessonsLearned = payload.lessonsLearned.slice(0, 2000);
+    if (payload.affectedServices?.length) clean.affectedServices = payload.affectedServices.slice(0, 12);
+    if (payload.timeline?.length) clean.timeline = payload.timeline.slice(0, 15);
+    if (payload.evidence) clean.evidence = payload.evidence.slice(0, 3000);
+    if (payload.hindsightDocumentId) clean.hindsightDocumentId = payload.hindsightDocumentId.slice(0, 128);
+
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateIncident(
+  uid: string,
+  id: string,
+  updates: Partial<IncidentRecord>
+): Promise<void> {
+  const path = `users/${uid}/incidents/${id}`;
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    const allowed: Array<keyof IncidentRecord> = [
+      'severity',
+      'title',
+      'errorSummary',
+      'rootCause',
+      'resolution',
+      'lessonsLearned',
+      'affectedServices',
+      'timeline',
+      'evidence',
+      'retainedInHindsight',
+      'hindsightDocumentId',
+    ];
+    for (const key of allowed) {
+      if (updates[key] !== undefined) clean[key] = updates[key];
+    }
+    await updateDoc(doc(db, path), clean);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadMemoryLogs(uid: string): Promise<MemoryLogRecord[]> {
+  const path = `users/${uid}/memoryLogs`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(80)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        operation: (data.operation || 'retain') as MemoryLogRecord['operation'],
+        bankId: String(data.bankId || 'nexops-pipeline-agent'),
+        source: (data.source || 'local-demo') as MemoryLogRecord['source'],
+        service: data.service ? String(data.service) : undefined,
+        version: data.version ? String(data.version) : undefined,
+        environment: data.environment ? String(data.environment) : undefined,
+        summary: String(data.summary || ''),
+        content: data.content ? String(data.content) : undefined,
+        rootCause: data.rootCause ? String(data.rootCause) : undefined,
+        resolution: data.resolution ? String(data.resolution) : undefined,
+        tags: Array.isArray(data.tags) ? data.tags : undefined,
+        deploymentId: data.deploymentId ? String(data.deploymentId) : undefined,
+        hindsightDocumentId: data.hindsightDocumentId ? String(data.hindsightDocumentId) : undefined,
+        latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+        isSynthetic: Boolean(data.isSynthetic),
+        createdAtIso: toIso(data.createdAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createMemoryLog(
+  uid: string,
+  payload: Omit<MemoryLogRecord, 'id' | 'ownerId' | 'createdAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/memoryLogs`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      operation: payload.operation,
+      bankId: payload.bankId.slice(0, 64),
+      source: payload.source,
+      summary: payload.summary.slice(0, 1000),
+      isSynthetic: Boolean(payload.isSynthetic),
+      createdAt: serverTimestamp(),
+    };
+    if (payload.service) clean.service = payload.service.slice(0, 100);
+    if (payload.version) clean.version = payload.version.slice(0, 64);
+    if (payload.environment) clean.environment = payload.environment.slice(0, 40);
+    if (payload.content) clean.content = payload.content.slice(0, 6000);
+    if (payload.rootCause) clean.rootCause = payload.rootCause.slice(0, 2000);
+    if (payload.resolution) clean.resolution = payload.resolution.slice(0, 2000);
+    if (payload.tags?.length) clean.tags = payload.tags.slice(0, 12);
+    if (payload.deploymentId) clean.deploymentId = payload.deploymentId.slice(0, 128);
+    if (payload.hindsightDocumentId) clean.hindsightDocumentId = payload.hindsightDocumentId.slice(0, 128);
+    if (typeof payload.latencyMs === 'number') clean.latencyMs = Math.max(0, Math.min(120000, payload.latencyMs));
+
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function loadAgentMessages(uid: string): Promise<AgentChatMessage[]> {
+  const path = `users/${uid}/agentMessages`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'asc'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        role: data.role === 'user' ? 'user' : 'assistant',
+        content: String(data.content || ''),
+        modelUsed: data.modelUsed ? String(data.modelUsed) : undefined,
+        source: data.source ? String(data.source) : undefined,
+        createdAtIso: toIso(data.createdAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createAgentMessage(
+  uid: string,
+  payload: Pick<AgentChatMessage, 'role' | 'content' | 'modelUsed' | 'source'>
+): Promise<string> {
+  const path = `users/${uid}/agentMessages`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      role: payload.role,
+      content: payload.content.slice(0, 8000),
+      createdAt: serverTimestamp(),
+    };
+    if (payload.modelUsed) clean.modelUsed = payload.modelUsed.slice(0, 120);
+    if (payload.source) clean.source = payload.source.slice(0, 64);
+
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function seedSyntheticDemoWorkspace(uid: string, bankId: string): Promise<void> {
+  const seed = buildSyntheticDemoData(bankId);
+  const batch = writeBatch(db);
+
+  for (const dep of seed.deployments) {
+    const ref = doc(collection(db, `users/${uid}/deployments`));
+    batch.set(ref, {
+      ownerId: uid,
+      ...dep,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  for (const inc of seed.incidents) {
+    const ref = doc(collection(db, `users/${uid}/incidents`));
+    batch.set(ref, {
+      ownerId: uid,
+      ...inc,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  for (const mem of seed.memoryLogs) {
+    const ref = doc(collection(db, `users/${uid}/memoryLogs`));
+    batch.set(ref, {
+      ownerId: uid,
+      ...mem,
+      createdAt: serverTimestamp(),
+    });
+  }
+
+  batch.update(doc(db, 'users', uid), {
+    demoSeeded: true,
+    workspaceMode: 'demo',
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function clearSyntheticDemoData(uid: string): Promise<void> {
+  const targets = ['deployments', 'incidents', 'memoryLogs'] as const;
+  for (const colName of targets) {
+    const path = `users/${uid}/${colName}`;
+    try {
+      const q = query(
+        collection(db, path),
+        where('ownerId', '==', uid),
+        where('isSynthetic', '==', true),
+        limit(80)
+      );
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        await deleteDoc(doc(db, path, d.id));
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  }
+  await updateUserPreferences(uid, { demoSeeded: false, workspaceMode: 'live' });
+}
+
+export async function loadProblemAnalyses(uid: string): Promise<ProblemAnalysisRecord[]> {
+  const path = `users/${uid}/problemAnalyses`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        title: String(data.title || 'Saved Analysis'),
+        problemSummary: String(data.problemSummary || ''),
+        severity: (data.severity || 'medium') as ProblemAnalysisRecord['severity'],
+        isDevOpsRelated: Boolean(data.isDevOpsRelated),
+        domainLabel: String(data.domainLabel || 'General'),
+        sections: (data.sections || {
+          whatIsTheProblem: '',
+          whyDoesItHappen: '',
+          whereDoesItHappen: '',
+          whatIsTheImpact: '',
+          rootCauseSummary: '',
+          confirmedEvidence: [],
+          possibleCauses: [],
+          assumptionsAndGaps: [],
+          howCanItBeSolved: [],
+          howCanItBePrevented: [],
+          howDoesNexopsHelp: '',
+        }) as ProblemAnalysisRecord['sections'],
+        devopsDetails: data.devopsDetails as ProblemAnalysisRecord['devopsDetails'],
+        sourceMeta: (data.sourceMeta || {
+          inputTypes: ['text'],
+          fetchStatus: 'not_requested',
+          extractedCharCount: 0,
+        }) as ProblemAnalysisRecord['sourceMeta'],
+        relatedMemories: Array.isArray(data.relatedMemories)
+          ? (data.relatedMemories as ProblemAnalysisRecord['relatedMemories'])
+          : [],
+        memoryRelevanceNotes: Array.isArray(data.memoryRelevanceNotes)
+          ? (data.memoryRelevanceNotes as ProblemAnalysisRecord['memoryRelevanceNotes'])
+          : [],
+        memorySource: (data.memorySource || 'local-demo') as ProblemAnalysisRecord['memorySource'],
+        aiProvider: (data.aiProvider === 'groq' ? 'groq' : 'deterministic-fallback'),
+        modelUsed: data.modelUsed ? String(data.modelUsed) : undefined,
+        limitations: Array.isArray(data.limitations) ? data.limitations.map(String) : [],
+        suggestedService: data.suggestedService ? String(data.suggestedService) : undefined,
+        suggestedTags: Array.isArray(data.suggestedTags) ? data.suggestedTags.map(String) : [],
+        generatedAtIso: data.generatedAtIso ? String(data.generatedAtIso) : toIso(data.createdAt),
+        submittedUrl: data.submittedUrl ? String(data.submittedUrl) : undefined,
+        submittedGithubUrl: data.submittedGithubUrl ? String(data.submittedGithubUrl) : undefined,
+        submittedTextPreview: data.submittedTextPreview ? String(data.submittedTextPreview) : undefined,
+        submittedErrorLogPreview: data.submittedErrorLogPreview
+          ? String(data.submittedErrorLogPreview)
+          : undefined,
+        retainedInHindsight: Boolean(data.retainedInHindsight),
+        hindsightDocumentId: data.hindsightDocumentId ? String(data.hindsightDocumentId) : undefined,
+        createdAtIso: toIso(data.createdAt),
+        updatedAtIso: toIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createProblemAnalysis(
+  uid: string,
+  payload: Omit<ProblemAnalysisRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/problemAnalyses`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      title: payload.title.slice(0, 140),
+      problemSummary: payload.problemSummary.slice(0, 800),
+      severity: payload.severity,
+      isDevOpsRelated: Boolean(payload.isDevOpsRelated),
+      domainLabel: payload.domainLabel.slice(0, 80),
+      sections: payload.sections,
+      sourceMeta: payload.sourceMeta,
+      relatedMemories: payload.relatedMemories.slice(0, 6),
+      memoryRelevanceNotes: payload.memoryRelevanceNotes.slice(0, 6),
+      memorySource: payload.memorySource,
+      aiProvider: payload.aiProvider,
+      limitations: payload.limitations.slice(0, 8),
+      suggestedTags: payload.suggestedTags.slice(0, 8),
+      generatedAtIso: payload.generatedAtIso,
+      retainedInHindsight: Boolean(payload.retainedInHindsight),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.devopsDetails) clean.devopsDetails = payload.devopsDetails;
+    if (payload.modelUsed) clean.modelUsed = payload.modelUsed.slice(0, 120);
+    if (payload.suggestedService) clean.suggestedService = payload.suggestedService.slice(0, 100);
+    if (payload.submittedUrl) clean.submittedUrl = payload.submittedUrl.slice(0, 2000);
+    if (payload.submittedGithubUrl) clean.submittedGithubUrl = payload.submittedGithubUrl.slice(0, 2000);
+    if (payload.submittedTextPreview) clean.submittedTextPreview = payload.submittedTextPreview.slice(0, 1000);
+    if (payload.submittedErrorLogPreview) {
+      clean.submittedErrorLogPreview = payload.submittedErrorLogPreview.slice(0, 1000);
+    }
+    if (payload.hindsightDocumentId) clean.hindsightDocumentId = payload.hindsightDocumentId.slice(0, 128);
+
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateProblemAnalysis(
+  uid: string,
+  id: string,
+  updates: Partial<Pick<ProblemAnalysisRecord, 'retainedInHindsight' | 'hindsightDocumentId'>>
+): Promise<void> {
+  const path = `users/${uid}/problemAnalyses/${id}`;
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.retainedInHindsight !== undefined) {
+      clean.retainedInHindsight = Boolean(updates.retainedInHindsight);
+    }
+    if (updates.hindsightDocumentId !== undefined) {
+      clean.hindsightDocumentId = updates.hindsightDocumentId.slice(0, 128);
+    }
+    await updateDoc(doc(db, path), clean);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteProblemAnalysis(uid: string, id: string): Promise<void> {
+  const path = `users/${uid}/problemAnalyses/${id}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+

@@ -1,0 +1,125 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user workspace profile stored privately under users/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 320 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "workspaceMode": { "type": "string", "enum": ["demo", "live"] },
+        "demoSeeded": { "type": "boolean" },
+        "preferredGroqModel": { "type": "string", "enum": ["openai/gpt-oss-120b", "qwen/qwen3-32b"] },
+        "hindsightBankId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "workspaceMode", "demoSeeded", "createdAt", "updatedAt"]
+    },
+    "Deployment": {
+      "title": "Deployment",
+      "description": "A deployment record tracking version, environment, infra/config changes, stages, outcome, and Hindsight retention state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "service": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["development", "staging", "production"] },
+        "status": { "type": "string", "enum": ["planned", "running", "succeeded", "failed", "rolled_back"] },
+        "infraChanges": { "type": "string", "maxLength": 2000 },
+        "configChanges": { "type": "string", "maxLength": 2000 },
+        "summary": { "type": "string", "maxLength": 500 },
+        "failureLog": { "type": "string", "maxLength": 8000 },
+        "errorMessage": { "type": "string", "maxLength": 1000 },
+        "rootCause": { "type": "string", "maxLength": 2000 },
+        "resolution": { "type": "string", "maxLength": 2000 },
+        "riskScore": { "type": "number" },
+        "riskLevel": { "type": "string", "enum": ["low", "moderate", "high", "critical"] },
+        "isSynthetic": { "type": "boolean" },
+        "retainedInHindsight": { "type": "boolean" },
+        "hindsightDocumentId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "service", "version", "environment", "status", "isSynthetic", "retainedInHindsight", "createdAt", "updatedAt"]
+    },
+    "Incident": {
+      "title": "Incident",
+      "description": "Recorded deployment incident with root cause analysis, affected services, resolution, and retained lessons.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deploymentId": { "type": "string", "maxLength": 128 },
+        "service": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "version": { "type": "string", "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["development", "staging", "production"] },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "errorSummary": { "type": "string", "maxLength": 1500 },
+        "rootCause": { "type": "string", "maxLength": 2000 },
+        "resolution": { "type": "string", "maxLength": 2000 },
+        "lessonsLearned": { "type": "string", "maxLength": 2000 },
+        "isSynthetic": { "type": "boolean" },
+        "retainedInHindsight": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "service", "environment", "severity", "title", "isSynthetic", "retainedInHindsight", "createdAt", "updatedAt"]
+    },
+    "MemoryLog": {
+      "title": "MemoryLog",
+      "description": "Audit trail and searchable local mirror of Hindsight RETAIN, RECALL, and REFLECT operations.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "operation": { "type": "string", "enum": ["retain", "recall", "reflect"] },
+        "bankId": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "source": { "type": "string", "enum": ["hindsight-cloud", "hindsight-self-hosted", "local-demo"] },
+        "service": { "type": "string", "maxLength": 100 },
+        "environment": { "type": "string", "maxLength": 40 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "content": { "type": "string", "maxLength": 6000 },
+        "isSynthetic": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "operation", "bankId", "source", "summary", "isSynthetic", "createdAt"]
+    },
+    "AgentMessage": {
+      "title": "AgentMessage",
+      "description": "Conversational turn with the AI DevOps Pipeline Agent.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "modelUsed": { "type": "string", "maxLength": 120 },
+        "source": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "content", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only user profile and non-secret integration preferences."
+    },
+    "/users/{userId}/deployments/{deploymentId}": {
+      "schema": { "$ref": "#/entities/Deployment" },
+      "description": "User-scoped deployment records and pipeline outcomes."
+    },
+    "/users/{userId}/incidents/{incidentId}": {
+      "schema": { "$ref": "#/entities/Incident" },
+      "description": "User-scoped incidents and root cause analyses."
+    },
+    "/users/{userId}/memoryLogs/{memoryLogId}": {
+      "schema": { "$ref": "#/entities/MemoryLog" },
+      "description": "User-scoped Hindsight memory operation logs and demo memories."
+    },
+    "/users/{userId}/agentMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/AgentMessage" },
+      "description": "User-scoped AI DevOps Agent conversation history."
+    }
+  }
+}
