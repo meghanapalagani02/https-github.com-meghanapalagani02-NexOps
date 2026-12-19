@@ -26,6 +26,30 @@ const HAND_SPRING = "transform .35s cubic-bezier(.3,1.2,.4,1)";
 const SIZE = 1080;
 
 type AuthMode = "signin" | "signup" | "reset";
+type AuthView = "google" | "email";
+
+function GoogleIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.52 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.46c-.28 1.5-1.12 2.77-2.39 3.62v3.01h3.87c2.26-2.08 3.58-5.15 3.58-8.84z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.87-3.01c-1.07.72-2.44 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.27v3.11A12 12 0 0 0 12 24z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.27 14.28a7.2 7.2 0 0 1 0-4.56V6.61H1.27a12 12 0 0 0 0 10.78l4-3.11z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.76c1.76 0 3.34.61 4.58 1.79l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4 3.11C6.22 6.87 8.87 4.76 12 4.76z"
+      />
+    </svg>
+  );
+}
 
 function mapFirebaseAuthError(err: unknown): string {
   const code =
@@ -44,11 +68,19 @@ function mapFirebaseAuthError(err: unknown): string {
     case "auth/email-already-in-use":
       return "Account already exists. Try signing in.";
     case "auth/popup-closed-by-user":
-      return "Sign-in popup closed.";
+      return "Google sign-in window was closed.";
+    case "auth/popup-blocked":
+      return "Pop-up was blocked by your browser. Allow pop-ups for this site and try again.";
+    case "auth/cancelled-popup-request":
+      return "Another sign-in window is already open.";
+    case "auth/unauthorized-domain":
+      return `This domain (${typeof window !== "undefined" ? window.location.hostname : "current host"}) is not authorized for Google Sign-In. Add it in Firebase Console → Authentication → Settings → Authorized domains.`;
+    case "auth/account-exists-with-different-credential":
+      return "An account already exists with this email using a different sign-in method.";
     case "auth/too-many-requests":
       return "Too many attempts. Wait a moment.";
     case "auth/operation-not-allowed":
-      return "Enable Email/Password in Firebase Console → Authentication → Sign-in method, or use Continue with Google below.";
+      return "Enable this sign-in method in Firebase Console → Authentication → Sign-in method, or use Continue with Google.";
     case "auth/network-request-failed":
       return "Network error. Check your connection.";
     default:
@@ -65,7 +97,8 @@ interface PipLoginProps {
 export function PipLogin({ onReplayIntro }: PipLoginProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<HTMLDivElement>(null);
-  const [live, setLive] = useState(false);
+  const [authView, setAuthView] = useState<AuthView>("google");
+  const [live, setLive] = useState(true);
   const [mode, setMode] = useState<AuthMode>("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -79,7 +112,8 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
 
   // Refs synced for rAF loop without restarting effect
   const stateRef = useRef({
-    live: false,
+    live: true,
+    authView: "google" as AuthView,
     email: "",
     password: "",
     focused: "none" as "none" | "email" | "password",
@@ -88,7 +122,7 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
     success: false,
     errAt: -9,
     typingAt: -9,
-    lastInputAt: 0,
+    lastInputAt: typeof performance !== "undefined" ? performance.now() / 1000 : 0,
     ptrX: 740,
     ptrY: 380,
     expr: "idle" as Expr,
@@ -99,13 +133,14 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
 
   useEffect(() => {
     stateRef.current.live = live;
+    stateRef.current.authView = authView;
     stateRef.current.email = email;
     stateRef.current.password = password;
     stateRef.current.focused = focusedField;
     stateRef.current.hoverBtn = hoverBtn;
     stateRef.current.submitting = submitting;
     stateRef.current.success = success;
-  }, [live, email, password, focusedField, hoverBtn, submitting, success]);
+  }, [live, authView, email, password, focusedField, hoverBtn, submitting, success]);
 
   useEffect(() => {
     const root = stageRef.current;
@@ -113,39 +148,63 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
     if (!root || !scene) return;
 
     const part = <T extends Element = HTMLElement>(name: string) =>
-      root.querySelector<T>(`[data-part="${name}"]`)!;
+      root.querySelector<T>(`[data-part="${name}"]`);
     const parts = (name: string) => [...root.querySelectorAll<HTMLElement>(`[data-part="${name}"]`)];
-    const led = part<HTMLCanvasElement>("led").getContext("2d");
-    const ledGlow = part<HTMLCanvasElement>("ledGlow").getContext("2d");
+    const led = part<HTMLCanvasElement>("led")?.getContext("2d");
+    const ledGlow = part<HTMLCanvasElement>("ledGlow")?.getContext("2d");
     if (!led || !ledGlow) return;
 
-    const [handL, handR] = parts("hand");
-    const [b1, b2, b3] = parts("label");
-    const pipParts = {
-      cursor: part("cursor"),
-      cursorArrow: part<SVGSVGElement>("arrow"),
-      pip: part("pip"),
-      antenna: part("antenna"),
-      glow: part("glow"),
-      halo: part("halo"),
-      earLights: parts("earLight"),
-      led,
-      ledGlow,
-      hands: [handL, handR] as [HTMLElement, HTMLElement],
-      emailField: part("emailField"),
-      passwordField: part("passwordField"),
-      emailValue: part("emailValue"),
-      passwordValue: part("passwordValue"),
-      emailCaret: part("emailCaret"),
-      passwordCaret: part("passwordCaret"),
-      error: part("error"),
-      button: part("button"),
-      labels: [b1, b2, b3] as [HTMLElement, HTMLElement, HTMLElement],
-      spinner: part("spinner"),
-      focused: s.focused,
+    const getPipParts = () => {
+      const [handL, handR] = parts("hand");
+      const [b1, b2, b3] = parts("label");
+      return {
+        cursor: part("cursor")!,
+        cursorArrow: part<SVGSVGElement>("arrow")!,
+        pip: part("pip")!,
+        antenna: part("antenna")!,
+        glow: part("glow")!,
+        halo: part("halo")!,
+        earLights: parts("earLight"),
+        led,
+        ledGlow,
+        hands: [handL, handR] as [HTMLElement, HTMLElement],
+        emailField: part("emailField"),
+        passwordField: part("passwordField"),
+        emailValue: part("emailValue"),
+        passwordValue: part("passwordValue"),
+        emailCaret: part("emailCaret"),
+        passwordCaret: part("passwordCaret"),
+        error: part("error"),
+        button: part("button")!,
+        labels: [b1, b2, b3] as [HTMLElement, HTMLElement, HTMLElement],
+        spinner: part("spinner")!,
+        focused: s.focused,
+      };
     };
 
-    const demoRender = createDemoRender(pipParts);
+    const pipParts = getPipParts();
+    const hasEmailDom =
+      pipParts.emailField &&
+      pipParts.passwordField &&
+      pipParts.emailValue &&
+      pipParts.passwordValue &&
+      pipParts.emailCaret &&
+      pipParts.passwordCaret &&
+      pipParts.error;
+
+    const demoRender = hasEmailDom
+      ? createDemoRender({
+          ...pipParts,
+          emailField: pipParts.emailField!,
+          passwordField: pipParts.passwordField!,
+          emailValue: pipParts.emailValue!,
+          passwordValue: pipParts.passwordValue!,
+          emailCaret: pipParts.emailCaret!,
+          passwordCaret: pipParts.passwordCaret!,
+          error: pipParts.error!,
+        })
+      : () => {};
+
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     window.__render = demoRender;
     window.__LOOP = DUR;
@@ -168,13 +227,15 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
       if (!stateRef.current.live) {
         stateRef.current.live = true;
         stateRef.current.lastInputAt = performance.now() / 1000;
-        // Reset inline demo styles cleanly
-        pipParts.emailField.style.borderColor = "";
-        pipParts.emailField.style.background = "";
-        pipParts.emailField.style.transform = "";
-        pipParts.error.style.opacity = "0";
-        pipParts.cursor.style.display = "none";
-        pipParts.pip.style.transform = "";
+        const p = getPipParts();
+        if (p.emailField) {
+          p.emailField.style.borderColor = "";
+          p.emailField.style.background = "";
+          p.emailField.style.transform = "";
+        }
+        if (p.error) p.error.style.opacity = "0";
+        if (p.cursor) p.cursor.style.display = "none";
+        if (p.pip) p.pip.style.transform = "";
         setLive(true);
       }
     };
@@ -196,14 +257,16 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
 
     const renderLive = (n: number) => {
       const st = stateRef.current;
-      pipParts.cursor.style.display = "none";
+      const p = getPipParts();
+      if (!p.pip || !p.button || !p.labels[0]) return;
+      if (p.cursor) p.cursor.style.display = "none";
       const dx = st.ptrX - EYE_AT.x;
       const dy = st.ptrY - EYE_AT.y;
       const d = Math.hypot(dx, dy);
       let gx = (dx / Math.max(d, 1)) * Math.min(1, d / 200) * 2.4;
       let gy = (dy / Math.max(d, 1)) * Math.min(1, d / 200) * 2.4;
-      const cover = st.focused === "password";
-      if (st.focused === "email" && n - st.typingAt < 1.2) {
+      const cover = st.authView === "email" && st.focused === "password";
+      if (st.authView === "email" && st.focused === "email" && n - st.typingAt < 1.2) {
         gx = -2 + Math.min(1, st.email.length / 16) * 3.2;
         gy = 2;
       }
@@ -218,7 +281,7 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
               ? "heart"
               : cover
                 ? "shy"
-                : st.focused === "email" && n - st.typingAt < 1.2
+                : st.authView === "email" && st.focused === "email" && n - st.typingAt < 1.2
                   ? "read"
                   : st.hoverBtn
                     ? "star"
@@ -236,8 +299,8 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
       const since = n - st.exprAt;
       const R = (x: Expr): [number, number] => (free(x) ? [Math.round(gx), Math.round(gy)] : [0, 0]);
       drawLED(
-        pipParts.led,
-        pipParts.ledGlow,
+        p.led,
+        p.ledGlow,
         bitmap(st.prevExpr, ...R(st.prevExpr), n),
         bitmap(st.expr, ...R(st.expr), n),
         want === "blink" ? 1 : cl(since / 0.34)
@@ -253,28 +316,32 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
       if (eu < 1.2) rot += 9 * Math.sin(eu * TAU * 2.2) * Math.exp(-2.2 * eu);
 
       const ee = eu < 1.8;
-      pipParts.emailField.style.borderColor = ee ? "#e5484d" : "";
-      pipParts.emailField.style.background = ee ? "#fff0ef" : "";
-      const shake = eu < 0.6 ? 7 * Math.sin(eu * TAU * 6) * Math.exp(-5 * eu) : 0;
-      pipParts.emailField.style.transform = `translateX(${shake}px)`;
-      pipParts.error.style.opacity = ee ? "1" : "0";
-      pipParts.error.style.transform = "none";
-      pipParts.error.style.filter = "none";
+      if (p.emailField) {
+        p.emailField.style.borderColor = ee ? "#e5484d" : "";
+        p.emailField.style.background = ee ? "#fff0ef" : "";
+        const shake = eu < 0.6 ? 7 * Math.sin(eu * TAU * 6) * Math.exp(-5 * eu) : 0;
+        p.emailField.style.transform = `translateX(${shake}px)`;
+      }
+      if (p.error) {
+        p.error.style.opacity = ee ? "1" : "0";
+        p.error.style.transform = "none";
+        p.error.style.filter = "none";
+      }
 
-      pipParts.pip.style.transform = `translateY(${ty}px) rotate(${rot}deg)`;
-      pipParts.antenna.style.transform = `rotate(${-rot * 1.4}deg)`;
+      p.pip.style.transform = `translateY(${ty}px) rotate(${rot}deg)`;
+      p.antenna.style.transform = `rotate(${-rot * 1.4}deg)`;
 
       const g = st.hoverBtn || st.success || st.submitting || ee ? 1 : 0;
-      pipParts.glow.style.opacity = String(g);
-      pipParts.halo.style.opacity = String(g * 0.9);
-      pipParts.glow.style.background = ee ? RED.glow : "";
-      pipParts.halo.style.background = ee ? RED.halo : "";
-      pipParts.earLights.forEach((b) => {
+      p.glow.style.opacity = String(g);
+      p.halo.style.opacity = String(g * 0.9);
+      p.glow.style.background = ee ? RED.glow : "";
+      p.halo.style.background = ee ? RED.halo : "";
+      p.earLights.forEach((b) => {
         b.style.opacity = String(g);
         b.style.background = ee ? RED.ear : RED.earGreen;
       });
 
-      pipParts.hands.forEach((h, i) => {
+      p.hands.forEach((h, i) => {
         const k = cover ? 1 : 0;
         h.style.transition = HAND_SPRING;
         h.style.transform = `translate(${L(REST[i][0], COVER[i][0], k)}px,${L(REST[i][1], COVER[i][1], k) + ty * k}px) rotate(${(i ? -1 : 1) * -14 * k}deg) scale(${1 + 0.35 * k})`;
@@ -282,15 +349,16 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
 
       const showLoading = st.submitting;
       const showWelcome = !st.submitting && st.success;
-      const setLbl = (el: HTMLElement, on: boolean) => {
+      const setLbl = (el: HTMLElement | undefined, on: boolean) => {
+        if (!el) return;
         el.style.opacity = on ? "1" : "0";
         el.style.transform = "none";
         el.style.filter = "none";
       };
-      setLbl(b1, !showLoading && !showWelcome);
-      setLbl(b2, showLoading);
-      setLbl(b3, showWelcome);
-      pipParts.spinner.style.transform = `rotate(${n * 720}deg)`;
+      setLbl(p.labels[0], !showLoading && !showWelcome);
+      setLbl(p.labels[1], showLoading);
+      setLbl(p.labels[2], showWelcome);
+      if (p.spinner) p.spinner.style.transform = `rotate(${n * 720}deg)`;
     };
 
     let raf = 0;
@@ -384,6 +452,10 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
   };
 
   const handleGoogle = async () => {
+    if (!live) {
+      setLive(true);
+      stateRef.current.live = true;
+    }
     setErrorMsg(null);
     setNoticeMsg(null);
     setGoogleBusy(true);
@@ -455,10 +527,14 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
           </div>
 
           {/* Card */}
-          <form className={s.card} onSubmit={handleSubmit} noValidate>
+          <form
+            className={s.card}
+            onSubmit={authView === "google" ? (e) => { e.preventDefault(); void handleGoogle(); } : handleSubmit}
+            noValidate
+          >
             <div className={s.capRow}>
               <div className={s.cap}>{TEXT.cap}</div>
-              {live && (
+              {authView === "email" && live && (
                 <div className={s.modeTabs}>
                   <button
                     type="button"
@@ -486,136 +562,159 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
               )}
             </div>
             <h1 className={s.title}>
-              {mode === "signin"
+              {authView === "google"
                 ? TEXT.title
-                : mode === "signup"
-                  ? "Create account"
-                  : "Reset password"}
+                : mode === "signin"
+                  ? TEXT.title
+                  : mode === "signup"
+                    ? "Create account"
+                    : "Reset password"}
             </h1>
 
-            {/* Email field */}
-            <div
-              className={`${s.field} ${s.fieldEmail} ${focusedField === "email" ? s.focused : ""}`}
-              data-part="emailField"
-            >
-              <span className={s.label}>{TEXT.email}</span>
-              {live ? (
-                <input
-                  type="email"
-                  autoComplete="email"
-                  value={email}
-                  onChange={(e) => {
-                    setEmail(e.target.value);
-                    stateRef.current.typingAt = performance.now() / 1000;
-                    stateRef.current.lastInputAt = performance.now() / 1000;
-                    if (errorMsg) setErrorMsg(null);
-                  }}
-                  onFocus={() => setFocusedField("email")}
-                  onBlur={() => {
-                    setFocusedField("none");
-                    if (email.trim() && !EMAIL_OK.test(email.trim())) {
-                      stateRef.current.errAt = performance.now() / 1000;
-                    }
-                  }}
-                  placeholder="you@company.com"
-                  className={s.realInput}
-                />
-              ) : (
-                <>
-                  <span className={s.value} data-part="emailValue" />
-                  <span className={s.caret} data-part="emailCaret" />
-                </>
-              )}
-              <span className={s.error} data-part="error">
-                {TEXT.error}
-              </span>
-            </div>
+            {authView === "google" ? (
+              <>
+                <div className={s.googleIntro}>
+                  <p>
+                    Sign in with your Google account to access your NEXOPS pipeline memory, risk ledger, and saved problem analyses.
+                  </p>
+                  <div className={s.googleNote}>
+                    <GoogleIcon size={13} />
+                    <span>Secured by Firebase Google Sign-In</span>
+                  </div>
+                </div>
 
-            {/* Password field */}
-            {mode !== "reset" ? (
-              <div
-                className={`${s.field} ${s.fieldPassword} ${focusedField === "password" ? s.focused : ""}`}
-                data-part="passwordField"
-              >
-                <span className={s.label}>{TEXT.password}</span>
-                {live ? (
-                  <input
-                    type="password"
-                    autoComplete={mode === "signup" ? "new-password" : "current-password"}
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      stateRef.current.typingAt = performance.now() / 1000;
-                      stateRef.current.lastInputAt = performance.now() / 1000;
-                      if (errorMsg) setErrorMsg(null);
-                    }}
-                    onFocus={() => setFocusedField("password")}
-                    onBlur={() => setFocusedField("none")}
-                    placeholder="Enter password"
-                    className={`${s.realInput} ${s.realInputPwd}`}
-                  />
-                ) : (
-                  <>
-                    <span className={s.dots} data-part="passwordValue" />
-                    <span className={s.caret} data-part="passwordCaret" />
-                  </>
-                )}
-              </div>
+                <button
+                  type="submit"
+                  disabled={submitting || googleBusy}
+                  className={s.button}
+                  data-part="button"
+                  onMouseEnter={() => setHoverBtn(true)}
+                  onMouseLeave={() => setHoverBtn(false)}
+                >
+                  <span className={s.buttonLabel} data-part="label">
+                    <GoogleIcon size={18} />
+                    <span>Continue with Google</span>
+                  </span>
+                  <span className={s.buttonLabel} data-part="label">
+                    <i className={s.spinner} data-part="spinner" /> Connecting to Google
+                  </span>
+                  <span className={s.buttonLabel} data-part="label">
+                    {TEXT.welcome}
+                  </span>
+                </button>
+              </>
             ) : (
-              <div className={s.resetHint}>
-                Enter your account email and we will send a Firebase password recovery link.
-              </div>
-            )}
+              <>
+                {/* Email field */}
+                <div
+                  className={`${s.field} ${s.fieldEmail} ${focusedField === "email" ? s.focused : ""}`}
+                  data-part="emailField"
+                >
+                  <span className={s.label}>{TEXT.email}</span>
+                  {live ? (
+                    <input
+                      type="email"
+                      autoComplete="email"
+                      value={email}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        stateRef.current.typingAt = performance.now() / 1000;
+                        stateRef.current.lastInputAt = performance.now() / 1000;
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      onFocus={() => setFocusedField("email")}
+                      onBlur={() => {
+                        setFocusedField("none");
+                        if (email.trim() && !EMAIL_OK.test(email.trim())) {
+                          stateRef.current.errAt = performance.now() / 1000;
+                        }
+                      }}
+                      placeholder="you@company.com"
+                      className={s.realInput}
+                    />
+                  ) : (
+                    <>
+                      <span className={s.value} data-part="emailValue" />
+                      <span className={s.caret} data-part="emailCaret" />
+                    </>
+                  )}
+                  <span className={s.error} data-part="error">
+                    {TEXT.error}
+                  </span>
+                </div>
 
-            {/* Submit button */}
-            <button
-              type="submit"
-              disabled={submitting || googleBusy}
-              className={s.button}
-              data-part="button"
-              onMouseEnter={() => setHoverBtn(true)}
-              onMouseLeave={() => setHoverBtn(false)}
-            >
-              <span className={s.buttonLabel} data-part="label">
-                {primaryLabel}
-              </span>
-              <span className={s.buttonLabel} data-part="label">
-                <i className={s.spinner} data-part="spinner" /> {TEXT.checking}
-              </span>
-              <span className={s.buttonLabel} data-part="label">
-                {TEXT.welcome}
-              </span>
-            </button>
+                {/* Password field */}
+                {mode !== "reset" ? (
+                  <div
+                    className={`${s.field} ${s.fieldPassword} ${focusedField === "password" ? s.focused : ""}`}
+                    data-part="passwordField"
+                  >
+                    <span className={s.label}>{TEXT.password}</span>
+                    {live ? (
+                      <input
+                        type="password"
+                        autoComplete={mode === "signup" ? "new-password" : "current-password"}
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          stateRef.current.typingAt = performance.now() / 1000;
+                          stateRef.current.lastInputAt = performance.now() / 1000;
+                          if (errorMsg) setErrorMsg(null);
+                        }}
+                        onFocus={() => setFocusedField("password")}
+                        onBlur={() => setFocusedField("none")}
+                        placeholder="Enter password"
+                        className={`${s.realInput} ${s.realInputPwd}`}
+                      />
+                    ) : (
+                      <>
+                        <span className={s.dots} data-part="passwordValue" />
+                        <span className={s.caret} data-part="passwordCaret" />
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <div className={s.resetHint}>
+                    Enter your account email and we will send a Firebase password recovery link.
+                  </div>
+                )}
+
+                {/* Submit button */}
+                <button
+                  type="submit"
+                  disabled={submitting || googleBusy}
+                  className={s.button}
+                  data-part="button"
+                  onMouseEnter={() => setHoverBtn(true)}
+                  onMouseLeave={() => setHoverBtn(false)}
+                >
+                  <span className={s.buttonLabel} data-part="label">
+                    {primaryLabel}
+                  </span>
+                  <span className={s.buttonLabel} data-part="label">
+                    <i className={s.spinner} data-part="spinner" /> {TEXT.checking}
+                  </span>
+                  <span className={s.buttonLabel} data-part="label">
+                    {TEXT.welcome}
+                  </span>
+                </button>
+              </>
+            )}
           </form>
 
-          {/* Subtle real auth & utility row below the exact Pip card */}
-          <div className={s.subRow}>
-            <button
-              type="button"
-              disabled={submitting || googleBusy}
-              onClick={handleGoogle}
-              className={s.googleBtn}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="#4285F4"
-                  d="M23.52 12.27c0-.85-.08-1.68-.22-2.48H12v4.69h6.46c-.28 1.5-1.12 2.77-2.39 3.62v3.01h3.87c2.26-2.08 3.58-5.15 3.58-8.84z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.87-3.01c-1.07.72-2.44 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.27v3.11A12 12 0 0 0 12 24z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.27 14.28a7.2 7.2 0 0 1 0-4.56V6.61H1.27a12 12 0 0 0 0 10.78l4-3.11z"
-                />
-                <path
-                  fill="#EA4335"
-                  d="M12 4.76c1.76 0 3.34.61 4.58 1.79l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4 3.11C6.22 6.87 8.87 4.76 12 4.76z"
-                />
-              </svg>
-              <span>{googleBusy ? "Connecting..." : "Continue with Google"}</span>
-            </button>
+          {/* Subtle utility row below the Pip card */}
+          <div className={`${s.subRow} ${authView === "google" ? s.subRowCenter : ""}`}>
+            {authView === "email" && (
+              <button
+                type="button"
+                disabled={submitting || googleBusy}
+                onClick={handleGoogle}
+                className={s.googleBtn}
+              >
+                <GoogleIcon size={16} />
+                <span>{googleBusy ? "Connecting..." : "Continue with Google"}</span>
+              </button>
+            )}
 
             <div className={s.subLinks}>
               <button
@@ -624,13 +723,37 @@ export function PipLogin({ onReplayIntro }: PipLoginProps) {
                 onClick={() => {
                   setLive(true);
                   stateRef.current.live = true;
-                  setMode(mode === "reset" ? "signin" : "reset");
                   setErrorMsg(null);
                   setNoticeMsg(null);
+                  setFocusedField("none");
+                  if (authView === "google") {
+                    setAuthView("email");
+                    setMode("signin");
+                  } else {
+                    setAuthView("google");
+                  }
                 }}
               >
-                {mode === "reset" ? "Back to sign in" : "Forgot password?"}
+                {authView === "google" ? "Use email & password" : "Back to Google sign-in"}
               </button>
+              {authView === "email" && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className={s.subBtn}
+                    onClick={() => {
+                      setLive(true);
+                      stateRef.current.live = true;
+                      setMode(mode === "reset" ? "signin" : "reset");
+                      setErrorMsg(null);
+                      setNoticeMsg(null);
+                    }}
+                  >
+                    {mode === "reset" ? "Back to sign in" : "Forgot password?"}
+                  </button>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <button type="button" className={s.subBtn} onClick={onReplayIntro}>
                 Replay intro

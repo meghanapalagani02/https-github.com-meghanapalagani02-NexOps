@@ -407,6 +407,32 @@
   top: 224px;
 }
 
+.googleIntro {
+  position: absolute;
+  left: 44px;
+  right: 44px;
+  top: 160px;
+  font-family: "Geist", sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  color: #6b6861;
+}
+
+.googleNote {
+  margin-top: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: #f1efeb;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  font-family: "Geist Mono", monospace;
+  font-size: 11px;
+  letter-spacing: 0.4px;
+  color: #55524c;
+}
+
 .button {
   position: absolute;
   left: 44px;
@@ -465,6 +491,10 @@
   font-family: "Geist", sans-serif;
   font-size: 13px;
   color: #8a877f;
+}
+
+.subRowCenter {
+  justify-content: center;
 }
 
 .googleBtn {
