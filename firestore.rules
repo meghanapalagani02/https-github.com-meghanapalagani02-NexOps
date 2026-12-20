@@ -2,34 +2,467 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function optStr(data, field, maxLen) {
+      return data.get(field, '') is string && data.get(field, '').size() <= maxLen;
+    }
+
+    function optList(data, field, maxLen) {
+      return data.get(field, []) is list && data.get(field, []).size() <= maxLen;
+    }
+
+    function optMap(data, field) {
+      return data.get(field, {}) is map;
+    }
+
+    function isValidEnv(val) {
+      return val in ['development', 'staging', 'production'];
+    }
+
+    function isValidMemorySource(val) {
+      return val in ['hindsight-cloud', 'hindsight-self-hosted', 'local-demo'];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'workspaceMode', 'demoSeeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'authProvider', 'googleProviderId',
+          'emailVerified', 'role', 'accountStatus',
+          'workspaceMode', 'demoSeeded', 'preferredGroqModel', 'explanationMode',
+          'onboardingCompleted', 'hindsightBankId', 'lastLoginAt', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == userId
+        && data.email is string && data.email.size() <= 320
+        && optStr(data, 'displayName', 120)
+        && optStr(data, 'photoURL', 1000)
+        && (!('authProvider' in data) || data.authProvider in ['google', 'password', 'linked'])
+        && optStr(data, 'googleProviderId', 128)
+        && (!('emailVerified' in data) || (data.emailVerified is bool && (!data.emailVerified || request.auth.token.email_verified == true)))
+        && (!('role' in data) || data.role in ['user', 'member', 'admin'])
+        && (!('accountStatus' in data) || data.accountStatus in ['active', 'disabled'])
+        && data.workspaceMode in ['demo', 'live']
+        && data.demoSeeded is bool
+        && (!('preferredGroqModel' in data) || data.preferredGroqModel in ['openai/gpt-oss-120b', 'qwen/qwen3-32b'])
+        && (!('explanationMode' in data) || data.explanationMode in ['beginner', 'advanced'])
+        && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
+        && (!('hindsightBankId' in data) || (data.hindsightBankId is string && data.hindsightBankId.size() >= 3 && data.hindsightBankId.size() <= 64 && data.hindsightBankId.matches('^[a-zA-Z0-9_-]+$')))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp);
+    }
+
+    function isValidProject(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'repositoryUrl', 'description', 'defaultEnvironment', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && optStr(data, 'repositoryUrl', 500)
+        && optStr(data, 'description', 1000)
+        && (!('defaultEnvironment' in data) || isValidEnv(data.defaultEnvironment))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeployment(data, userId) {
+      return data.keys().hasAll(['ownerId', 'service', 'version', 'environment', 'status', 'isSynthetic', 'retainedInHindsight', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'service', 'version', 'environment', 'status',
+          'branch', 'commitRef', 'buildInfo', 'infraChanges', 'configChanges', 'summary',
+          'failureLog', 'errorMessage', 'rootCause', 'resolution',
+          'preventiveActions', 'stages', 'riskScore', 'riskLevel',
+          'isSynthetic', 'retainedInHindsight', 'hindsightDocumentId',
+          'deployedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'projectId', 128)
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 100
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 64
+        && isValidEnv(data.environment)
+        && data.status in ['planned', 'running', 'succeeded', 'failed', 'rolled_back']
+        && optStr(data, 'branch', 120)
+        && optStr(data, 'commitRef', 80)
+        && optStr(data, 'buildInfo', 1000)
+        && optStr(data, 'infraChanges', 2000)
+        && optStr(data, 'configChanges', 2000)
+        && optStr(data, 'summary', 500)
+        && optStr(data, 'failureLog', 8000)
+        && optStr(data, 'errorMessage', 1000)
+        && optStr(data, 'rootCause', 2000)
+        && optStr(data, 'resolution', 2000)
+        && optList(data, 'preventiveActions', 10)
+        && optList(data, 'stages', 6)
+        && (!('riskScore' in data) || (data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100))
+        && (!('riskLevel' in data) || data.riskLevel in ['low', 'moderate', 'high', 'critical'])
+        && data.isSynthetic is bool
+        && data.retainedInHindsight is bool
+        && optStr(data, 'hindsightDocumentId', 128)
+        && optStr(data, 'deployedBy', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIncident(data, userId) {
+      return data.keys().hasAll(['ownerId', 'service', 'environment', 'severity', 'title', 'isSynthetic', 'retainedInHindsight', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'deploymentId', 'service', 'version', 'environment',
+          'severity', 'status', 'title', 'description', 'errorSummary', 'rootCause',
+          'impact', 'resolution', 'lessonsLearned', 'preventionRecommendations',
+          'affectedServices', 'timeline', 'evidence',
+          'isSynthetic', 'retainedInHindsight', 'hindsightDocumentId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'projectId', 128)
+        && optStr(data, 'deploymentId', 128)
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 100
+        && optStr(data, 'version', 64)
+        && isValidEnv(data.environment)
+        && data.severity in ['low', 'medium', 'high', 'critical']
+        && (!('status' in data) || data.status in ['open', 'investigating', 'resolved'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && optStr(data, 'description', 2000)
+        && optStr(data, 'errorSummary', 1500)
+        && optStr(data, 'rootCause', 2000)
+        && optStr(data, 'impact', 1500)
+        && optStr(data, 'resolution', 2000)
+        && optStr(data, 'lessonsLearned', 2000)
+        && optList(data, 'preventionRecommendations', 12)
+        && optList(data, 'affectedServices', 12)
+        && optList(data, 'timeline', 15)
+        && optStr(data, 'evidence', 3000)
+        && data.isSynthetic is bool
+        && data.retainedInHindsight is bool
+        && optStr(data, 'hindsightDocumentId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemoryLog(data, userId) {
+      return data.keys().hasAll(['ownerId', 'operation', 'bankId', 'source', 'summary', 'isSynthetic', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'operation', 'bankId', 'source', 'service', 'version',
+          'environment', 'summary', 'content', 'rootCause', 'resolution', 'tags',
+          'deploymentId', 'incidentId', 'hindsightDocumentId', 'latencyMs', 'isSynthetic', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'projectId', 128)
+        && data.operation in ['retain', 'recall', 'reflect']
+        && data.bankId is string && data.bankId.size() >= 3 && data.bankId.size() <= 64
+        && isValidMemorySource(data.source)
+        && optStr(data, 'service', 100)
+        && optStr(data, 'version', 64)
+        && optStr(data, 'environment', 40)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000
+        && optStr(data, 'content', 6000)
+        && optStr(data, 'rootCause', 2000)
+        && optStr(data, 'resolution', 2000)
+        && optList(data, 'tags', 12)
+        && optStr(data, 'deploymentId', 128)
+        && optStr(data, 'incidentId', 128)
+        && optStr(data, 'hindsightDocumentId', 128)
+        && (!('latencyMs' in data) || (data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 120000))
+        && data.isSynthetic is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAgentMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'content', 'modelUsed', 'source', 'createdAt'])
+        && data.ownerId == userId
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 8000
+        && optStr(data, 'modelUsed', 120)
+        && optStr(data, 'source', 64)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProblemAnalysis(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'problemSummary', 'severity', 'isDevOpsRelated',
+          'domainLabel', 'sections', 'sourceMeta', 'memorySource', 'aiProvider',
+          'retainedInHindsight', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'title', 'problemSummary', 'severity', 'isDevOpsRelated',
+          'domainLabel', 'sections', 'beginnerExplanation', 'advancedExplanation',
+          'explanationModeUsed', 'devopsDetails', 'githubReport', 'sourceMeta',
+          'relatedMemories', 'memoryRelevanceNotes', 'memorySource', 'aiProvider',
+          'modelUsed', 'limitations', 'suggestedService', 'suggestedTags',
+          'generatedAtIso', 'submittedUrl', 'submittedGithubUrl',
+          'submittedTextPreview', 'submittedErrorLogPreview',
+          'retainedInHindsight', 'hindsightDocumentId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'projectId', 128)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.problemSummary is string && data.problemSummary.size() <= 1000
+        && data.severity in ['low', 'medium', 'high', 'critical']
+        && data.isDevOpsRelated is bool
+        && data.domainLabel is string && data.domainLabel.size() <= 80
+        && data.sections is map
+        && optMap(data, 'beginnerExplanation')
+        && optMap(data, 'advancedExplanation')
+        && (!('explanationModeUsed' in data) || data.explanationModeUsed in ['beginner', 'advanced'])
+        && optMap(data, 'devopsDetails')
+        && optMap(data, 'githubReport')
+        && data.sourceMeta is map
+        && optList(data, 'relatedMemories', 8)
+        && optList(data, 'memoryRelevanceNotes', 8)
+        && isValidMemorySource(data.memorySource)
+        && data.aiProvider in ['groq', 'deterministic-fallback']
+        && optStr(data, 'modelUsed', 120)
+        && optList(data, 'limitations', 8)
+        && optStr(data, 'suggestedService', 100)
+        && optList(data, 'suggestedTags', 10)
+        && optStr(data, 'generatedAtIso', 64)
+        && optStr(data, 'submittedUrl', 2000)
+        && optStr(data, 'submittedGithubUrl', 2000)
+        && optStr(data, 'submittedTextPreview', 1000)
+        && optStr(data, 'submittedErrorLogPreview', 1000)
+        && data.retainedInHindsight is bool
+        && optStr(data, 'hindsightDocumentId', 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRiskAssessment(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'service', 'version', 'environment', 'riskScore',
+          'riskCategory', 'limitedAssessment', 'aiProvider', 'memorySource', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'deploymentId', 'service', 'version', 'environment',
+          'riskScore', 'riskCategory', 'identifiedRisks', 'mitigationRecommendations',
+          'calculationBreakdown', 'limitedAssessment', 'aiProvider', 'modelUsed',
+          'memorySource', 'memoryUsedCount', 'headline', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'projectId', 128)
+        && optStr(data, 'deploymentId', 128)
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 100
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 64
+        && isValidEnv(data.environment)
+        && data.riskScore is number && data.riskScore >= 0 && data.riskScore <= 100
+        && data.riskCategory in ['low', 'moderate', 'high', 'critical']
+        && optList(data, 'identifiedRisks', 12)
+        && optList(data, 'mitigationRecommendations', 10)
+        && optList(data, 'calculationBreakdown', 12)
+        && data.limitedAssessment is bool
+        && data.aiProvider in ['groq', 'deterministic-fallback']
+        && optStr(data, 'modelUsed', 120)
+        && isValidMemorySource(data.memorySource)
+        && (!('memoryUsedCount' in data) || (data.memoryUsedCount is number && data.memoryUsedCount >= 0 && data.memoryUsedCount <= 100))
+        && optStr(data, 'headline', 240)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMemoryReference(data, userId) {
+      return data.keys().hasAll(['ownerId', 'userId', 'hindsightBankId', 'memoryCategory', 'source', 'summary', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'userId', 'projectId', 'incidentId', 'deploymentId', 'analysisId',
+          'hindsightBankId', 'hindsightDocumentId', 'memoryCategory', 'source', 'summary', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && data.userId == userId
+        && optStr(data, 'projectId', 128)
+        && optStr(data, 'incidentId', 128)
+        && optStr(data, 'deploymentId', 128)
+        && optStr(data, 'analysisId', 128)
+        && data.hindsightBankId is string && data.hindsightBankId.size() >= 3 && data.hindsightBankId.size() <= 64
+        && optStr(data, 'hindsightDocumentId', 128)
+        && data.memoryCategory in ['incident', 'deployment', 'analysis', 'insight', 'manual']
+        && isValidMemorySource(data.source)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data, userId) {
+      return data.keys().hasAll(['ownerId', 'userId', 'action', 'resource', 'status', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'userId', 'action', 'resource', 'resourceId', 'status', 'detail', 'createdAt'])
+        && data.ownerId == userId
+        && data.userId == userId
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data['resource'] is string && data['resource'].size() >= 1 && data['resource'].size() <= 80
+        && optStr(data, 'resourceId', 128)
+        && data.status in ['ok', 'warning', 'error']
+        && optStr(data, 'detail', 400)
+        && data.createdAt is timestamp;
+    }
+
+    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
 
     match /users/{userId} {
-      allow get, create, update: if request.auth != null && request.auth.uid == userId;
+      allow get: if isOwner(userId) && isValidId(userId);
       allow list, delete: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'member'])
+        && (!('accountStatus' in request.resource.data) || request.resource.data.accountStatus == 'active')
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && (!('role' in resource.data) || request.resource.data.role == resource.data.role)
+        && (!('accountStatus' in resource.data) || request.resource.data.accountStatus == resource.data.accountStatus)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'authProvider', 'googleProviderId', 'emailVerified',
+          'workspaceMode', 'demoSeeded', 'preferredGroqModel', 'explanationMode',
+          'onboardingCompleted', 'hindsightBankId', 'lastLoginAt', 'updatedAt'
+        ]);
+
+      match /projects/{projectId} {
+        allow get: if isOwner(userId) && isValidId(projectId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(projectId)
+          && isValidProject(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(projectId)
+          && isValidProject(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'repositoryUrl', 'description', 'defaultEnvironment', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(projectId);
+      }
 
       match /deployments/{deploymentId} {
-        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow get: if isOwner(userId) && isValidId(deploymentId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(deploymentId)
+          && isValidDeployment(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(deploymentId)
+          && isValidDeployment(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'projectId', 'branch', 'commitRef', 'buildInfo', 'status', 'stages',
+            'failureLog', 'errorMessage', 'rootCause', 'resolution',
+            'preventiveActions', 'riskScore', 'riskLevel',
+            'retainedInHindsight', 'hindsightDocumentId',
+            'infraChanges', 'configChanges', 'summary', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(deploymentId);
       }
 
       match /incidents/{incidentId} {
-        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow get: if isOwner(userId) && isValidId(incidentId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(incidentId)
+          && isValidIncident(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(incidentId)
+          && isValidIncident(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'projectId', 'severity', 'status', 'title', 'description',
+            'errorSummary', 'rootCause', 'impact', 'resolution',
+            'lessonsLearned', 'preventionRecommendations', 'affectedServices',
+            'timeline', 'evidence', 'retainedInHindsight', 'hindsightDocumentId', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(incidentId);
       }
 
       match /memoryLogs/{memoryLogId} {
-        allow get, list, create, delete: if request.auth != null && request.auth.uid == userId;
+        allow get: if isOwner(userId) && isValidId(memoryLogId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(memoryLogId)
+          && isValidMemoryLog(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
         allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(memoryLogId);
       }
 
       match /agentMessages/{messageId} {
-        allow get, list, create, delete: if request.auth != null && request.auth.uid == userId;
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(messageId)
+          && isValidAgentMessage(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
         allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(messageId);
       }
 
       match /problemAnalyses/{analysisId} {
-        allow get, list, create, update, delete: if request.auth != null && request.auth.uid == userId;
+        allow get: if isOwner(userId) && isValidId(analysisId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(analysisId)
+          && isValidProblemAnalysis(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(analysisId)
+          && isValidProblemAnalysis(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'projectId', 'retainedInHindsight', 'hindsightDocumentId', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(analysisId);
+      }
+
+      match /riskAssessments/{riskId} {
+        allow get: if isOwner(userId) && isValidId(riskId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(riskId)
+          && isValidRiskAssessment(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(riskId);
+      }
+
+      match /memoryReferences/{refId} {
+        allow get: if isOwner(userId) && isValidId(refId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(refId)
+          && isValidMemoryReference(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(refId);
+      }
+
+      match /activityLogs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && isValidActivityLog(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
       }
     }
   }

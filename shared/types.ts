@@ -3,8 +3,24 @@ export type DeploymentStatus = 'planned' | 'running' | 'succeeded' | 'failed' | 
 export type RiskLevel = 'low' | 'moderate' | 'high' | 'critical';
 export type StageState = 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
 export type IncidentSeverity = 'low' | 'medium' | 'high' | 'critical';
+export type IncidentStatus = 'open' | 'investigating' | 'resolved';
 export type MemorySource = 'hindsight-cloud' | 'hindsight-self-hosted' | 'local-demo';
 export type GroqModelId = 'openai/gpt-oss-120b' | 'qwen/qwen3-32b';
+export type UserRole = 'user' | 'member' | 'admin';
+export type AuthProviderType = 'google' | 'password' | 'linked';
+export type AccountStatus = 'active' | 'disabled';
+export type ExplanationMode = 'beginner' | 'advanced';
+
+export interface ProjectRecord {
+  id: string;
+  ownerId: string;
+  name: string;
+  repositoryUrl?: string;
+  description?: string;
+  defaultEnvironment?: Environment;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
 
 export interface PipelineStage {
   name: 'Build' | 'Test' | 'Staging' | 'Production';
@@ -16,10 +32,14 @@ export interface PipelineStage {
 export interface DeploymentRecord {
   id: string;
   ownerId: string;
+  projectId?: string;
   service: string;
   version: string;
   environment: Environment;
   status: DeploymentStatus;
+  branch?: string;
+  commitRef?: string;
+  buildInfo?: string;
   infraChanges?: string;
   configChanges?: string;
   summary?: string;
@@ -48,16 +68,21 @@ export interface IncidentTimelineItem {
 export interface IncidentRecord {
   id: string;
   ownerId: string;
+  projectId?: string;
   deploymentId?: string;
   service: string;
   version?: string;
   environment: Environment;
   severity: IncidentSeverity;
+  status?: IncidentStatus;
   title: string;
+  description?: string;
   errorSummary?: string;
   rootCause?: string;
+  impact?: string;
   resolution?: string;
   lessonsLearned?: string;
+  preventionRecommendations?: string[];
   affectedServices?: string[];
   timeline?: IncidentTimelineItem[];
   evidence?: string;
@@ -71,6 +96,7 @@ export interface IncidentRecord {
 export interface MemoryLogRecord {
   id: string;
   ownerId: string;
+  projectId?: string;
   operation: 'retain' | 'recall' | 'reflect';
   bankId: string;
   source: MemorySource;
@@ -83,9 +109,38 @@ export interface MemoryLogRecord {
   resolution?: string;
   tags?: string[];
   deploymentId?: string;
+  incidentId?: string;
   hindsightDocumentId?: string;
   latencyMs?: number;
   isSynthetic: boolean;
+  createdAtIso: string;
+}
+
+export interface MemoryReferenceRecord {
+  id: string;
+  ownerId: string;
+  userId: string;
+  projectId?: string;
+  incidentId?: string;
+  deploymentId?: string;
+  analysisId?: string;
+  hindsightBankId: string;
+  hindsightDocumentId?: string;
+  memoryCategory: 'incident' | 'deployment' | 'analysis' | 'insight' | 'manual';
+  source: MemorySource;
+  summary: string;
+  createdAtIso: string;
+}
+
+export interface ActivityLogRecord {
+  id: string;
+  ownerId: string;
+  userId: string;
+  action: string;
+  resource: string;
+  resourceId?: string;
+  status: 'ok' | 'warning' | 'error';
+  detail?: string;
   createdAtIso: string;
 }
 
@@ -118,6 +173,13 @@ export interface RecommendedMitigation {
   whyItMatters: string;
 }
 
+export interface RiskCalculationItem {
+  category: 'environment' | 'change_keywords' | 'build_error' | 'history' | 'incidents' | 'memory' | 'baseline';
+  label: string;
+  points: number;
+  detail: string;
+}
+
 export interface RiskAssessmentResult {
   evidenceScore: number;
   riskLevel: RiskLevel;
@@ -131,6 +193,9 @@ export interface RiskAssessmentResult {
   contributingFactors: ContributingFactor[];
   supportingMemories: RecalledMemoryItem[];
   mitigations: RecommendedMitigation[];
+  calculationBreakdown?: RiskCalculationItem[];
+  limitedAssessment?: boolean;
+  deploymentReadiness?: 'proceed' | 'proceed_with_guardrails' | 'hold_review';
   withoutMemoryComparison?: {
     evidenceScore: number;
     riskLevel: RiskLevel;
@@ -138,6 +203,28 @@ export interface RiskAssessmentResult {
     missedInsights: string[];
   };
   generatedAtIso: string;
+}
+
+export interface RiskAssessmentRecord {
+  id: string;
+  ownerId: string;
+  projectId?: string;
+  deploymentId?: string;
+  service: string;
+  version: string;
+  environment: Environment;
+  riskScore: number;
+  riskCategory: RiskLevel;
+  identifiedRisks: string[];
+  mitigationRecommendations: string[];
+  calculationBreakdown?: RiskCalculationItem[];
+  limitedAssessment: boolean;
+  aiProvider: 'groq' | 'deterministic-fallback';
+  modelUsed?: string;
+  memorySource: MemorySource;
+  memoryUsedCount: number;
+  headline: string;
+  createdAtIso: string;
 }
 
 export interface AgentChatMessage {
@@ -181,6 +268,7 @@ export interface IntegrationStatus {
     firestoreDatabaseId: string;
     configured: boolean;
   };
+  envChecklist?: Record<string, boolean>;
 }
 
 export type ProblemFetchStatus =
@@ -190,6 +278,28 @@ export type ProblemFetchStatus =
   | 'login_required'
   | 'unavailable'
   | 'invalid_url';
+
+export interface GitHubRepoReport {
+  fullName: string;
+  htmlUrl: string;
+  description?: string;
+  defaultBranch?: string;
+  visibility: 'public';
+  primaryLanguage?: string;
+  languages: string[];
+  openIssuesCount?: number;
+  starsCount?: number;
+  pushedAt?: string;
+  detectedFrameworks: string[];
+  manifestFiles: string[];
+  configFiles: string[];
+  ciWorkflows: string[];
+  dependencyHighlights: string[];
+  configRisks: string[];
+  treeSample: string[];
+  treeTruncated: boolean;
+  rateLimited?: boolean;
+}
 
 export interface ProblemSourceMeta {
   inputTypes: Array<'url' | 'github' | 'text' | 'error_log'>;
@@ -233,6 +343,25 @@ export interface ProblemAnalysisSections {
   howDoesNexopsHelp: string;
 }
 
+export interface BeginnerExplanation {
+  simpleSummary: string;
+  keyTerms: Array<{ term: string; meaning: string }>;
+  whatHappened: string;
+  whyItHappened: string;
+  stepByStep: string[];
+  practicalExample: string;
+  whatToDoNext: string;
+}
+
+export interface AdvancedExplanation {
+  technicalSummary: string;
+  architectureNotes: string;
+  evidenceSummary: string;
+  configAndInfraNotes: string;
+  riskNotes: string;
+  technicalRecommendations: string[];
+}
+
 export interface ProblemAnalysisResult {
   title: string;
   problemSummary: string;
@@ -240,7 +369,11 @@ export interface ProblemAnalysisResult {
   isDevOpsRelated: boolean;
   domainLabel: string;
   sections: ProblemAnalysisSections;
+  beginnerExplanation?: BeginnerExplanation;
+  advancedExplanation?: AdvancedExplanation;
+  explanationModeUsed?: ExplanationMode;
   devopsDetails?: ProblemDevOpsDetails;
+  githubReport?: GitHubRepoReport;
   sourceMeta: ProblemSourceMeta;
   relatedMemories: RecalledMemoryItem[];
   memoryRelevanceNotes: ProblemMemoryNote[];
@@ -256,6 +389,7 @@ export interface ProblemAnalysisResult {
 export interface ProblemAnalysisRecord extends ProblemAnalysisResult {
   id: string;
   ownerId: string;
+  projectId?: string;
   submittedUrl?: string;
   submittedGithubUrl?: string;
   submittedTextPreview?: string;
@@ -265,4 +399,3 @@ export interface ProblemAnalysisRecord extends ProblemAnalysisResult {
   createdAtIso: string;
   updatedAtIso: string;
 }
-

@@ -9,6 +9,7 @@ interface IncidentsViewProps {
     payload: Omit<IncidentRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
   ) => Promise<void>
   onRetainIncident: (inc: IncidentRecord) => Promise<void>
+  onUpdateIncident?: (id: string, updates: Partial<IncidentRecord>) => Promise<void>
 }
 
 function Constellation({ seed }: { seed: number }) {
@@ -47,6 +48,7 @@ export function IncidentsView({
   incidents,
   onCreateIncident,
   onRetainIncident,
+  onUpdateIncident,
 }: IncidentsViewProps) {
   const [index, setIndex] = useState(0)
   const [showCreate, setShowCreate] = useState(false)
@@ -149,8 +151,27 @@ export function IncidentsView({
                 </p>
                 <footer className="mt-4 flex flex-wrap items-center gap-4 text-sm text-[#FFF4F1]">
                   <span>
-                    {active.service} {active.version || ''} · {active.environment}
+                    {active.service} {active.version || ''} · {active.environment} ·{' '}
+                    {(active.status || (active.resolution ? 'resolved' : 'open')).toUpperCase()}
                   </span>
+                  {onUpdateIncident && (
+                    <button
+                      type="button"
+                      disabled={busyId === active.id}
+                      onClick={async () => {
+                        setBusyId(active.id)
+                        try {
+                          const nextStatus = active.status === 'resolved' ? 'open' : 'resolved'
+                          await onUpdateIncident(active.id, { status: nextStatus })
+                        } finally {
+                          setBusyId(null)
+                        }
+                      }}
+                      className="btn btn--inv-outline btn--sm"
+                    >
+                      {active.status === 'resolved' ? 'Reopen' : 'Mark resolved'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={busyId === active.id}

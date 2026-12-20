@@ -162,7 +162,7 @@ export async function validatePublicHttpUrl(
   return { ok: true, url: parsed };
 }
 
-async function readBodyWithCap(
+export async function readBodyWithCap(
   response: Response,
   maxBytes: number
 ): Promise<{ text: string; truncated: boolean }> {
@@ -215,7 +215,7 @@ async function readBodyWithCap(
   };
 }
 
-async function safeFetchPublic(
+export async function safeFetchPublic(
   initialUrl: string,
   extraHeaders?: Record<string, string>
 ): Promise<
@@ -400,7 +400,7 @@ function extractTechnicalDetails(text: string): string[] {
   return details.slice(0, 8);
 }
 
-function parseGitHubUrl(rawUrl: string):
+export function parseGitHubUrl(rawUrl: string):
   | { type: 'repo'; owner: string; repo: string }
   | { type: 'issue'; owner: string; repo: string; number: string }
   | null {

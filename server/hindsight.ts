@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import { HindsightClient } from '@vectorize-io/hindsight-client';
+import { scrubSecrets } from './security.ts';
 import type { MemorySource, RecalledMemoryItem } from '../shared/types.ts';
 
 const DEFAULT_CLOUD_URL = 'https://api.hindsight.vectorize.io';
@@ -35,6 +37,17 @@ export function resolveBankId(requested?: string): string {
     return requested.trim();
   }
   return cfg.defaultBankId;
+}
+
+/**
+ * Derives a deterministic, per-user isolated Hindsight bank ID from the verified Firebase UID.
+ * Prevents cross-user memory leakage even if two users specify the same bank name.
+ */
+export function resolveUserBankId(uid: string, requested?: string): string {
+  const base = resolveBankId(requested);
+  const hash = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 12);
+  const prefix = base.slice(0, 48).replace(/[-_]+$/, '') || 'nexops';
+  return `${prefix}-u${hash}`;
 }
 
 export function getHindsightMode(): MemorySource {
@@ -78,7 +91,7 @@ export async function checkHindsightHealth(bankIdOverride?: string): Promise<Hin
       baseUrl: cfg.baseUrl,
       bankId,
       missingEnvVars: cfg.missingEnvVars,
-      error: 'HINDSIGHT_API_KEY is not set in server secrets. Running in honest local demo mode.',
+      error: 'HINDSIGHT_API_KEY is not set in server secrets. Local workspace memory only.',
     };
   }
 
@@ -95,7 +108,7 @@ export async function checkHindsightHealth(bankIdOverride?: string): Promise<Hin
       missingEnvVars: [],
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unable to reach Hindsight endpoint.';
+    const message = err instanceof Error ? scrubSecrets(err.message) : 'Unable to reach Hindsight endpoint.';
     return {
       configured: true,
       connected: false,
@@ -121,7 +134,7 @@ export async function ensureNexopsBank(bankIdOverride?: string): Promise<{
       ok: false,
       bankId,
       mode: 'local-demo',
-      error: 'HINDSIGHT_API_KEY is missing. Configure it in server secrets to create a live bank.',
+      error: 'HINDSIGHT_API_KEY is missing. Configure it in server secrets to initialize a live Hindsight bank.',
     };
   }
 
@@ -148,7 +161,7 @@ export async function ensureNexopsBank(bankIdOverride?: string): Promise<{
       ok: false,
       bankId,
       mode: 'local-demo',
-      error: err instanceof Error ? err.message : 'Failed to initialize Hindsight memory bank.',
+      error: err instanceof Error ? scrubSecrets(err.message) : 'Failed to initialize Hindsight memory bank.',
     };
   }
 }
@@ -175,6 +188,7 @@ export async function retainToHindsight(
   payload: RetainIncidentPayload
 ): Promise<{
   ok: boolean;
+  connected: boolean;
   source: MemorySource;
   bankId: string;
   documentId: string;
@@ -189,30 +203,34 @@ export async function retainToHindsight(
       ? payload.documentId
       : `nexops-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-  const structuredContent = [
-    `Deployment Memory — Service: ${payload.service} (${payload.version || 'unspecified'})`,
-    `Environment: ${payload.environment} | Outcome: ${payload.outcome}`,
-    `Summary: ${payload.summary}`,
-    payload.infraChanges ? `Infrastructure Changes: ${payload.infraChanges}` : '',
-    payload.configChanges ? `Configuration Changes: ${payload.configChanges}` : '',
-    payload.errorMessage ? `Error Signature: ${payload.errorMessage}` : '',
-    payload.rootCause ? `Root Cause: ${payload.rootCause}` : '',
-    payload.impact ? `Downstream Impact: ${payload.impact}` : '',
-    payload.resolution ? `Resolution: ${payload.resolution}` : '',
-    payload.preventiveAction ? `Preventive Action: ${payload.preventiveAction}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const structuredContent = scrubSecrets(
+    [
+      `Deployment Memory — Service: ${payload.service} (${payload.version || 'unspecified'})`,
+      `Environment: ${payload.environment} | Outcome: ${payload.outcome}`,
+      `Summary: ${payload.summary}`,
+      payload.infraChanges ? `Infrastructure Changes: ${payload.infraChanges}` : '',
+      payload.configChanges ? `Configuration Changes: ${payload.configChanges}` : '',
+      payload.errorMessage ? `Error Signature: ${payload.errorMessage}` : '',
+      payload.rootCause ? `Root Cause: ${payload.rootCause}` : '',
+      payload.impact ? `Downstream Impact: ${payload.impact}` : '',
+      payload.resolution ? `Resolution: ${payload.resolution}` : '',
+      payload.preventiveAction ? `Preventive Action: ${payload.preventiveAction}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  );
 
   const cfg = getHindsightEnvConfig();
   if (!cfg.configured) {
     return {
-      ok: true,
+      ok: false,
+      connected: false,
       source: 'local-demo',
       bankId,
       documentId,
       structuredContent,
       latencyMs: Date.now() - started,
+      liveError: 'HINDSIGHT_API_KEY is not configured. Entry was NOT sent to Hindsight Cloud; save in local Firestore mirror only.',
     };
   }
 
@@ -230,7 +248,7 @@ export async function retainToHindsight(
 
     await client.retain(bankId, structuredContent, {
       timestamp: new Date(),
-      context: `NEXOPS deployment ${payload.outcome} on ${payload.service} (${payload.environment})`,
+      context: scrubSecrets(`NEXOPS deployment ${payload.outcome} on ${payload.service} (${payload.environment})`),
       documentId,
       tags,
       metadata: {
@@ -244,6 +262,7 @@ export async function retainToHindsight(
 
     return {
       ok: true,
+      connected: true,
       source: cfg.isCloud ? 'hindsight-cloud' : 'hindsight-self-hosted',
       bankId,
       documentId,
@@ -253,12 +272,13 @@ export async function retainToHindsight(
   } catch (err) {
     return {
       ok: false,
+      connected: false,
       source: 'local-demo',
       bankId,
       documentId,
       structuredContent,
       latencyMs: Date.now() - started,
-      liveError: err instanceof Error ? err.message : 'Hindsight retain failed.',
+      liveError: err instanceof Error ? scrubSecrets(err.message) : 'Hindsight retain failed.',
     };
   }
 }
@@ -291,7 +311,7 @@ export async function recallFromHindsight(
 
   try {
     const client = buildClient();
-    const res = await client.recall(bankId, query, {
+    const res = await client.recall(bankId, scrubSecrets(query), {
       budget: 'mid',
       maxTokens: options?.maxTokens ?? 2048,
       includeEntities: true,
@@ -332,7 +352,7 @@ export async function recallFromHindsight(
       bankId,
       items: [],
       latencyMs: Date.now() - started,
-      liveError: err instanceof Error ? err.message : 'Hindsight recall request failed.',
+      liveError: err instanceof Error ? scrubSecrets(err.message) : 'Hindsight recall request failed.',
     };
   }
 }
@@ -367,8 +387,8 @@ export async function reflectWithHindsight(
 
   try {
     const client = buildClient();
-    const res = await client.reflect(bankId, query, {
-      context,
+    const res = await client.reflect(bankId, scrubSecrets(query), {
+      context: context ? scrubSecrets(context) : undefined,
       budget: 'low',
       includeFacts: true,
       signal: AbortSignal.timeout(20000),
@@ -391,7 +411,7 @@ export async function reflectWithHindsight(
       text: '',
       basedOnCount: 0,
       latencyMs: Date.now() - started,
-      liveError: err instanceof Error ? err.message : 'Hindsight reflect request failed.',
+      liveError: err instanceof Error ? scrubSecrets(err.message) : 'Hindsight reflect request failed.',
     };
   }
 }
@@ -424,7 +444,7 @@ export async function listHindsightMemories(
     const client = buildClient();
     const res = await client.listMemories(bankId, {
       limit: Math.min(Math.max(options?.limit || 30, 1), 100),
-      q: options?.q || undefined,
+      q: options?.q ? scrubSecrets(options.q) : undefined,
       signal: AbortSignal.timeout(12000),
     });
     return {
@@ -448,7 +468,7 @@ export async function listHindsightMemories(
       bankId,
       total: 0,
       items: [],
-      error: err instanceof Error ? err.message : 'Failed to list Hindsight memories.',
+      error: err instanceof Error ? scrubSecrets(err.message) : 'Failed to list Hindsight memories.',
     };
   }
 }

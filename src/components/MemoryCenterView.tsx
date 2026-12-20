@@ -41,7 +41,7 @@ export function MemoryCenterView({
   // RETAIN
   const [rService, setRService] = useState('payments-api')
   const [rVersion, setRVersion] = useState('v2.15.0')
-  const [rEnv, setREnv] = useState('production')
+  const [rEnv, setREnv] = useState<'development' | 'staging' | 'production'>('production')
   const [rSummary, setRSummary] = useState('')
   const [rRootCause, setRRootCause] = useState('')
   const [rResolution, setRResolution] = useState('')
@@ -60,11 +60,15 @@ export function MemoryCenterView({
     setBusy(true)
     setStatusMsg(null)
     try {
-      const res = await apiPost<{ ok: boolean; bankId: string; mode: string; message?: string }>(
+      const res = await apiPost<{ ok: boolean; bankId: string; mode: string; error?: string }>(
         '/api/hindsight/ensure-bank',
         { bankId }
       )
-      setStatusMsg(res.message || `Bank "${res.bankId}" verified (${res.mode}).`)
+      setStatusMsg(
+        res.ok
+          ? `Bank "${res.bankId}" verified (${res.mode}).`
+          : res.error || `Unable to initialize bank "${res.bankId}".`
+      )
       await onRefreshStatus()
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to verify bank.')
@@ -79,25 +83,32 @@ export function MemoryCenterView({
     setBusy(true)
     setStatusMsg(null)
     try {
+      const summary = rSummary.trim()
       const content = [
         `Service: ${rService} ${rVersion} (${rEnv})`,
-        `Summary: ${rSummary}`,
+        `Summary: ${summary}`,
         rRootCause ? `Root Cause: ${rRootCause}` : '',
         rResolution ? `Resolution: ${rResolution}` : '',
       ]
         .filter(Boolean)
         .join('\n')
-      const res = await apiPost<{ ok: boolean; source: MemorySource; documentId?: string }>(
-        '/api/hindsight/retain',
-        {
-          bankId,
-          content,
-          service: rService,
-          version: rVersion,
-          environment: rEnv,
-          tags: [rService, rEnv, 'manual-retain'],
-        }
-      )
+      const res = await apiPost<{
+        ok: boolean
+        connected?: boolean
+        source: MemorySource
+        documentId?: string
+        liveError?: string
+      }>('/api/hindsight/retain', {
+        bankId,
+        service: rService.trim() || 'general',
+        version: rVersion.trim() || undefined,
+        environment: rEnv,
+        outcome: 'note',
+        summary,
+        rootCause: rRootCause.trim() || undefined,
+        resolution: rResolution.trim() || undefined,
+        tags: [rService.trim() || 'general', rEnv, 'manual-retain'],
+      })
       await onLogMemory({
         operation: 'retain',
         bankId,
@@ -105,7 +116,7 @@ export function MemoryCenterView({
         service: rService,
         version: rVersion,
         environment: rEnv,
-        summary: rSummary.trim(),
+        summary,
         content,
         rootCause: rRootCause.trim() || undefined,
         resolution: rResolution.trim() || undefined,
@@ -116,7 +127,11 @@ export function MemoryCenterView({
       setRSummary('')
       setRRootCause('')
       setRResolution('')
-      setStatusMsg(`Memory retained via ${res.source}.`)
+      setStatusMsg(
+        res.connected && res.source !== 'local-demo'
+          ? `Retained to live Hindsight (${res.source}).`
+          : res.liveError || 'Saved locally in Firestore mirror (Hindsight Cloud not connected).'
+      )
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Retain failed.')
     } finally {
@@ -131,19 +146,23 @@ export function MemoryCenterView({
     setStatusMsg(null)
     try {
       const localMemories = memoryLogs.filter((m) => m.operation === 'retain')
-      const res = await apiPost<{ results: RecalledMemoryItem[]; source: MemorySource }>(
-        '/api/hindsight/recall',
-        { bankId, query: recallQuery.trim(), localMemories }
-      )
-      setRecalled(res.results || [])
+      const res = await apiPost<{
+        items: RecalledMemoryItem[]
+        connected?: boolean
+        source: MemorySource
+        notice?: string
+      }>('/api/hindsight/recall', { bankId, query: recallQuery.trim(), localMemories })
+      const matches = res.items || []
+      setRecalled(matches)
       setRecallSource(res.source)
       setActiveStep(3)
+      if (res.notice) setStatusMsg(res.notice)
       await onLogMemory({
         operation: 'recall',
         bankId,
         source: res.source,
         summary: `Recall query: ${recallQuery.trim()}`,
-        content: `Returned ${res.results?.length || 0} matching memories.`,
+        content: `Returned ${matches.length} matching memories.`,
         isSynthetic: false,
       })
     } catch (err) {
@@ -160,19 +179,23 @@ export function MemoryCenterView({
     setStatusMsg(null)
     try {
       const localMemories = memoryLogs.filter((m) => m.operation === 'retain')
-      const res = await apiPost<{ reflection: string; source: MemorySource }>(
-        '/api/hindsight/reflect',
-        { bankId, query: reflectQuery.trim(), localMemories }
-      )
-      setReflection(res.reflection)
+      const res = await apiPost<{
+        text: string
+        connected?: boolean
+        source: MemorySource
+        notice?: string
+      }>('/api/hindsight/reflect', { bankId, query: reflectQuery.trim(), localMemories })
+      const output = res.text || ''
+      setReflection(output)
       setReflectSource(res.source)
       setActiveStep(4)
+      if (res.notice) setStatusMsg(res.notice)
       await onLogMemory({
         operation: 'reflect',
         bankId,
         source: res.source,
         summary: `Reflection: ${reflectQuery.trim()}`,
-        content: res.reflection.slice(0, 1000),
+        content: output.slice(0, 1000),
         isSynthetic: false,
       })
     } catch (err) {
@@ -290,7 +313,7 @@ export function MemoryCenterView({
                     />
                     <select
                       value={rEnv}
-                      onChange={(e) => setREnv(e.target.value)}
+                      onChange={(e) => setREnv(e.target.value as 'development' | 'staging' | 'production')}
                       className="atlas-input"
                     >
                       <option value="production">production</option>

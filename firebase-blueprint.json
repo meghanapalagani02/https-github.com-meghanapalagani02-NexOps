@@ -8,25 +8,53 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 320 },
         "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "authProvider": { "type": "string", "enum": ["google", "password", "linked"] },
+        "googleProviderId": { "type": "string", "maxLength": 128 },
+        "emailVerified": { "type": "boolean" },
+        "role": { "type": "string", "enum": ["user", "member", "admin"] },
+        "accountStatus": { "type": "string", "enum": ["active", "disabled"] },
         "workspaceMode": { "type": "string", "enum": ["demo", "live"] },
         "demoSeeded": { "type": "boolean" },
         "preferredGroqModel": { "type": "string", "enum": ["openai/gpt-oss-120b", "qwen/qwen3-32b"] },
+        "explanationMode": { "type": "string", "enum": ["beginner", "advanced"] },
+        "onboardingCompleted": { "type": "boolean" },
         "hindsightBankId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "workspaceMode", "demoSeeded", "createdAt", "updatedAt"]
     },
-    "Deployment": {
-      "title": "Deployment",
-      "description": "A deployment record tracking version, environment, infra/config changes, stages, outcome, and Hindsight retention state.",
+    "Project": {
+      "title": "Project",
+      "description": "Tracked service or repository project owned by an authenticated user.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "repositoryUrl": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "defaultEnvironment": { "type": "string", "enum": ["development", "staging", "production"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "createdAt", "updatedAt"]
+    },
+    "Deployment": {
+      "title": "Deployment",
+      "description": "A deployment record tracking project, branch, commit, version, environment, infra/config changes, stages, outcome, and Hindsight retention state.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
         "service": { "type": "string", "minLength": 1, "maxLength": 100 },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "environment": { "type": "string", "enum": ["development", "staging", "production"] },
         "status": { "type": "string", "enum": ["planned", "running", "succeeded", "failed", "rolled_back"] },
+        "branch": { "type": "string", "maxLength": 120 },
+        "commitRef": { "type": "string", "maxLength": 80 },
+        "buildInfo": { "type": "string", "maxLength": 1000 },
         "infraChanges": { "type": "string", "maxLength": 2000 },
         "configChanges": { "type": "string", "maxLength": 2000 },
         "summary": { "type": "string", "maxLength": 500 },
@@ -34,11 +62,14 @@
         "errorMessage": { "type": "string", "maxLength": 1000 },
         "rootCause": { "type": "string", "maxLength": 2000 },
         "resolution": { "type": "string", "maxLength": 2000 },
+        "preventiveActions": { "type": "array" },
+        "stages": { "type": "array" },
         "riskScore": { "type": "number" },
         "riskLevel": { "type": "string", "enum": ["low", "moderate", "high", "critical"] },
         "isSynthetic": { "type": "boolean" },
         "retainedInHindsight": { "type": "boolean" },
         "hindsightDocumentId": { "type": "string", "maxLength": 128 },
+        "deployedBy": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -46,22 +77,31 @@
     },
     "Incident": {
       "title": "Incident",
-      "description": "Recorded deployment incident with root cause analysis, affected services, resolution, and retained lessons.",
+      "description": "Recorded deployment incident with status, root cause analysis, impact, prevention steps, affected services, resolution, and retained lessons.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
         "deploymentId": { "type": "string", "maxLength": 128 },
         "service": { "type": "string", "minLength": 1, "maxLength": 100 },
         "version": { "type": "string", "maxLength": 64 },
         "environment": { "type": "string", "enum": ["development", "staging", "production"] },
         "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "status": { "type": "string", "enum": ["open", "investigating", "resolved"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
         "errorSummary": { "type": "string", "maxLength": 1500 },
         "rootCause": { "type": "string", "maxLength": 2000 },
+        "impact": { "type": "string", "maxLength": 1500 },
         "resolution": { "type": "string", "maxLength": 2000 },
         "lessonsLearned": { "type": "string", "maxLength": 2000 },
+        "preventionRecommendations": { "type": "array" },
+        "affectedServices": { "type": "array" },
+        "timeline": { "type": "array" },
+        "evidence": { "type": "string", "maxLength": 3000 },
         "isSynthetic": { "type": "boolean" },
         "retainedInHindsight": { "type": "boolean" },
+        "hindsightDocumentId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -73,13 +113,22 @@
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
         "operation": { "type": "string", "enum": ["retain", "recall", "reflect"] },
         "bankId": { "type": "string", "minLength": 3, "maxLength": 64 },
         "source": { "type": "string", "enum": ["hindsight-cloud", "hindsight-self-hosted", "local-demo"] },
         "service": { "type": "string", "maxLength": 100 },
+        "version": { "type": "string", "maxLength": 64 },
         "environment": { "type": "string", "maxLength": 40 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "content": { "type": "string", "maxLength": 6000 },
+        "rootCause": { "type": "string", "maxLength": 2000 },
+        "resolution": { "type": "string", "maxLength": 2000 },
+        "tags": { "type": "array" },
+        "deploymentId": { "type": "string", "maxLength": 128 },
+        "incidentId": { "type": "string", "maxLength": 128 },
+        "hindsightDocumentId": { "type": "string", "maxLength": 128 },
+        "latencyMs": { "type": "number" },
         "isSynthetic": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -98,12 +147,114 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "role", "content", "createdAt"]
+    },
+    "ProblemAnalysis": {
+      "title": "ProblemAnalysis",
+      "description": "Structured AI problem analysis record including optional GitHub repository report and Hindsight memory links.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "problemSummary": { "type": "string", "maxLength": 1000 },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "isDevOpsRelated": { "type": "boolean" },
+        "domainLabel": { "type": "string", "maxLength": 80 },
+        "sections": { "type": "object" },
+        "devopsDetails": { "type": "object" },
+        "githubReport": { "type": "object" },
+        "sourceMeta": { "type": "object" },
+        "relatedMemories": { "type": "array" },
+        "memoryRelevanceNotes": { "type": "array" },
+        "memorySource": { "type": "string", "enum": ["hindsight-cloud", "hindsight-self-hosted", "local-demo"] },
+        "aiProvider": { "type": "string", "enum": ["groq", "deterministic-fallback"] },
+        "modelUsed": { "type": "string", "maxLength": 120 },
+        "limitations": { "type": "array" },
+        "suggestedService": { "type": "string", "maxLength": 100 },
+        "suggestedTags": { "type": "array" },
+        "generatedAtIso": { "type": "string", "maxLength": 64 },
+        "submittedUrl": { "type": "string", "maxLength": 2000 },
+        "submittedGithubUrl": { "type": "string", "maxLength": 2000 },
+        "submittedTextPreview": { "type": "string", "maxLength": 1000 },
+        "submittedErrorLogPreview": { "type": "string", "maxLength": 1000 },
+        "retainedInHindsight": { "type": "boolean" },
+        "hindsightDocumentId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "problemSummary", "severity", "isDevOpsRelated", "domainLabel", "sections", "sourceMeta", "memorySource", "aiProvider", "retainedInHindsight", "createdAt", "updatedAt"]
+    },
+    "RiskAssessment": {
+      "title": "RiskAssessment",
+      "description": "Persisted pre-deployment risk evaluation with calculation breakdown and mitigations.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "deploymentId": { "type": "string", "maxLength": 128 },
+        "service": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "environment": { "type": "string", "enum": ["development", "staging", "production"] },
+        "riskScore": { "type": "number" },
+        "riskCategory": { "type": "string", "enum": ["low", "moderate", "high", "critical"] },
+        "identifiedRisks": { "type": "array" },
+        "mitigationRecommendations": { "type": "array" },
+        "calculationBreakdown": { "type": "array" },
+        "limitedAssessment": { "type": "boolean" },
+        "aiProvider": { "type": "string", "enum": ["groq", "deterministic-fallback"] },
+        "modelUsed": { "type": "string", "maxLength": 120 },
+        "memorySource": { "type": "string", "enum": ["hindsight-cloud", "hindsight-self-hosted", "local-demo"] },
+        "memoryUsedCount": { "type": "number" },
+        "headline": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "service", "version", "environment", "riskScore", "riskCategory", "limitedAssessment", "aiProvider", "memorySource", "createdAt"]
+    },
+    "MemoryReference": {
+      "title": "MemoryReference",
+      "description": "Cross-reference linking NEXOPS records (deployments, incidents, analyses) to Hindsight memory bank documents.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "incidentId": { "type": "string", "maxLength": 128 },
+        "deploymentId": { "type": "string", "maxLength": 128 },
+        "analysisId": { "type": "string", "maxLength": 128 },
+        "hindsightBankId": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "hindsightDocumentId": { "type": "string", "maxLength": 128 },
+        "memoryCategory": { "type": "string", "enum": ["incident", "deployment", "analysis", "insight", "manual"] },
+        "source": { "type": "string", "enum": ["hindsight-cloud", "hindsight-self-hosted", "local-demo"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "userId", "hindsightBankId", "memoryCategory", "source", "summary", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable per-user audit trail of NEXOPS actions (CRUD, analysis, risk runs, retains).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "resource": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "resourceId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["ok", "warning", "error"] },
+        "detail": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "userId", "action", "resource", "status", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Owner-only user profile and non-secret integration preferences."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "User-scoped service/repository projects."
     },
     "/users/{userId}/deployments/{deploymentId}": {
       "schema": { "$ref": "#/entities/Deployment" },
@@ -115,11 +266,27 @@
     },
     "/users/{userId}/memoryLogs/{memoryLogId}": {
       "schema": { "$ref": "#/entities/MemoryLog" },
-      "description": "User-scoped Hindsight memory operation logs and demo memories."
+      "description": "User-scoped Hindsight memory operation logs and local mirror memories."
     },
     "/users/{userId}/agentMessages/{messageId}": {
       "schema": { "$ref": "#/entities/AgentMessage" },
       "description": "User-scoped AI DevOps Agent conversation history."
+    },
+    "/users/{userId}/problemAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/ProblemAnalysis" },
+      "description": "User-scoped AI problem analysis reports and GitHub repository intelligence."
+    },
+    "/users/{userId}/riskAssessments/{riskId}": {
+      "schema": { "$ref": "#/entities/RiskAssessment" },
+      "description": "User-scoped pre-deployment risk assessment history."
+    },
+    "/users/{userId}/memoryReferences/{refId}": {
+      "schema": { "$ref": "#/entities/MemoryReference" },
+      "description": "User-scoped links between app entities and Hindsight bank documents."
+    },
+    "/users/{userId}/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "User-scoped immutable audit trail of NEXOPS operations."
     }
   }
 }

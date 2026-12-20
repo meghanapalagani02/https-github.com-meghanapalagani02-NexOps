@@ -1,24 +1,38 @@
 # NEXOPS Firestore Security Specification
 
-## Data Invariants
-1. Every document under `/users/{userId}` and its subcollections belongs exclusively to `request.auth.uid == userId`.
-2. Users cannot read, list, create, update, or delete another user's profile, deployments, incidents, memory logs, or agent messages.
-3. No API keys, tokens, or secrets are ever stored in Firestore documents; only non-secret preferences (`preferredGroqModel`, `hindsightBankId`).
-4. All document IDs match `^[a-zA-Z0-9_\-]+$` and are at most 128 characters.
-5. `ownerId`, `uid`, and `createdAt` are immutable after creation; timestamps match `request.time`.
-6. Every string and list has explicit upper size bounds to prevent oversized writes.
-7. Default-deny catch-all at the root of `match /databases/{database}/documents`.
+## 1. Access Model & Data Invariants
+- All user data lives under `/users/{userId}` with strict owner isolation (`request.auth != null && request.auth.uid == userId`).
+- Global default-deny catch-all rule (`match /{document=**} { allow read, write: if false; }`) blocks every unlisted collection or path.
+- PII (`email`) is only readable by `isOwner(userId)` via single-document `get`; `list` and `delete` on `/users/{userId}` are forbidden.
+- **Note on email verification:** NEXOPS intentionally allows immediate sign-in with any valid email/password account or Google Sign-In per product requirements. Therefore rules do not require `request.auth.token.email_verified == true` for owner-isolated workspace writes; users should enable email verification and review rules before broad multi-tenant sharing.
+- **Immutable fields:** `uid` / `ownerId` and `createdAt` cannot be modified after creation. `role` and `accountStatus` cannot be escalated or modified by clients on `users/{userId}`.
+- **Immutable audit collections:** `memoryLogs`, `agentMessages`, `riskAssessments`, `memoryReferences` forbid `update`; `activityLogs` forbids both `update` and `delete`.
+- **Temporal integrity:** `createdAt == request.time` on `create` and `updatedAt == request.time` on `update`.
+- **Query enforcement:** Every `allow list` verifies `existing().ownerId == request.auth.uid` so queries must scope to the authenticated owner.
+- **Size & schema guards:** Every write passes a standalone `isValid[Entity]` validator with `hasAll` + `hasOnly` allowlists, type checks, enum checks, list bounds, and string length limits matching `firebase-blueprint.json`.
 
-## Adversarial Test Cases ("Dirty Dozen")
-1. Unauthenticated read of `/users/alice` -> DENIED
-2. Authenticated `bob` reading `/users/alice` -> DENIED
-3. Authenticated `bob` listing `/users/alice/deployments` -> DENIED
-4. `alice` creating deployment with `ownerId: "bob"` -> DENIED
-5. `alice` creating deployment with unknown shadow field `isAdmin: true` -> DENIED
-6. `alice` creating deployment with 200-char document ID -> DENIED
-7. `alice` creating deployment with `status: "invalid_status"` -> DENIED
-8. `alice` creating deployment with 20KB `failureLog` -> DENIED
-9. `alice` updating deployment `ownerId` or `createdAt` -> DENIED
-10. `alice` updating deployment with client-forged `updatedAt` != `request.time` -> DENIED
-11. `alice` creating memoryLog with invalid operation `"delete"` -> DENIED
-12. `alice` attempting to write to undeclared collection `/secrets/apiKeys` -> DENIED
+## 2. Adversarial "Dirty Dozen" Payloads (Expected: `PERMISSION_DENIED`)
+1. Unauthenticated read of `/users/alice/projects/p1`.
+2. Cross-tenant read: Bob (`uid: bob`) reads `/users/alice/deployments/d1`.
+3. Cross-tenant list without owner scope: Bob lists `/users/alice/incidents`.
+4. Identity spoofing: Alice creates a project with `ownerId: "bob"`.
+5. Privilege escalation on signup: Alice creates `/users/alice` with `role: "admin"`.
+6. Privilege escalation on update: Alice updates `/users/alice` with `affectedKeys: ['role']`.
+7. Shadow field injection: Alice creates a deployment with extra field `isVerified: true`.
+8. Immutable field tampering: Alice updates a deployment changing `ownerId` or `createdAt`.
+9. Audit log tampering: Alice updates or deletes an entry in `/users/alice/activityLogs/log1`.
+10. Timestamp spoofing: Alice creates an incident with client timestamp `createdAt: 2020-01-01T00:00:00Z`.
+11. Resource poisoning: Alice submits a 1.5KB document ID (`isValidId` fails) or a 10KB `summary` string (`size() <= 500` fails).
+12. Invalid enum / numeric bounds: Alice creates a risk assessment with `riskScore: 999` or `riskCategory: "extreme"`.
+
+## 3. Collections Secured
+- `/users/{userId}`
+- `/users/{userId}/projects/{projectId}`
+- `/users/{userId}/deployments/{deploymentId}`
+- `/users/{userId}/incidents/{incidentId}`
+- `/users/{userId}/memoryLogs/{memoryLogId}`
+- `/users/{userId}/agentMessages/{messageId}`
+- `/users/{userId}/problemAnalyses/{analysisId}`
+- `/users/{userId}/riskAssessments/{riskId}`
+- `/users/{userId}/memoryReferences/{refId}`
+- `/users/{userId}/activityLogs/{logId}`

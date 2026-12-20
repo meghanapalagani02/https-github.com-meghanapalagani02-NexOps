@@ -4,6 +4,7 @@ import type {
   MemorySource,
   RecalledMemoryItem,
   RecommendedMitigation,
+  RiskCalculationItem,
   RiskLevel,
 } from '../shared/types.ts';
 
@@ -90,6 +91,8 @@ export interface DeterministicRiskInput {
   errorLog?: string;
   recalledMemories: RecalledMemoryItem[];
   memorySource: MemorySource;
+  pastDeployments?: Array<{ service: string; environment: string; status: string; riskScore?: number }>;
+  recentIncidents?: Array<{ service: string; environment: string; severity: string; status?: string }>;
 }
 
 const HIGH_RISK_KEYWORDS: Array<{ pattern: RegExp; label: string; points: number; explanation: string }> = [
@@ -139,15 +142,28 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
   withoutMemorySummary: string;
   missedInsights: string[];
   contributingFactors: ContributingFactor[];
+  calculationBreakdown: RiskCalculationItem[];
+  limitedAssessment: boolean;
+  deploymentReadiness: 'proceed' | 'proceed_with_guardrails' | 'hold_review';
   mitigations: RecommendedMitigation[];
   headline: string;
   reasoningSummary: string;
 } {
   const combinedText = `${input.service} ${input.infraChanges || ''} ${input.configChanges || ''} ${input.errorLog || ''}`;
+  const serviceNorm = input.service.toLowerCase().trim();
   const factors: ContributingFactor[] = [];
+  const breakdown: RiskCalculationItem[] = [];
 
-  // Baseline for environment
   const envPoints = input.environment === 'production' ? 14 : input.environment === 'staging' ? 6 : 2;
+  breakdown.push({
+    category: 'environment',
+    label: `Environment (${input.environment})`,
+    points: envPoints,
+    detail:
+      input.environment === 'production'
+        ? 'Production carries direct customer blast radius.'
+        : 'Non-production environment limits direct customer impact.',
+  });
   factors.push({
     factor: `Target environment: ${input.environment}`,
     impact: input.environment === 'production' ? 'medium' : 'low',
@@ -159,9 +175,17 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
   });
 
   let staticScore = envPoints;
+  let matchedKeywordCount = 0;
   for (const rule of HIGH_RISK_KEYWORDS) {
     if (rule.pattern.test(combinedText)) {
       staticScore += rule.points;
+      matchedKeywordCount += 1;
+      breakdown.push({
+        category: 'change_keywords',
+        label: rule.label,
+        points: rule.points,
+        detail: rule.explanation,
+      });
       factors.push({
         factor: rule.label,
         impact: rule.points >= 15 ? 'high' : 'medium',
@@ -171,8 +195,15 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
     }
   }
 
-  if (input.errorLog && input.errorLog.trim().length > 0) {
+  const hasErrorLog = Boolean(input.errorLog && input.errorLog.trim().length > 0);
+  if (hasErrorLog) {
     staticScore += 14;
+    breakdown.push({
+      category: 'build_error',
+      label: 'Attached build / error log signals',
+      points: 14,
+      detail: 'Error output attached to this release elevates regression likelihood.',
+    });
     factors.push({
       factor: 'Build, test, or staging error signals attached',
       impact: 'high',
@@ -181,27 +212,106 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
     });
   }
 
-  const withoutMemoryScore = Math.min(68, Math.max(8, staticScore));
+  // Historical deployment failure rate for this service
+  const sameServiceDeps = (input.pastDeployments || []).filter(
+    (d) => d.service.toLowerCase().trim() === serviceNorm
+  );
+  const pastFailures = sameServiceDeps.filter(
+    (d) => d.status === 'failed' || d.status === 'rolled_back'
+  ).length;
+  let historyPoints = 0;
+  if (pastFailures > 0) {
+    historyPoints = Math.min(18, pastFailures * 6);
+    breakdown.push({
+      category: 'history',
+      label: `Prior failures on ${input.service} (${pastFailures})`,
+      points: historyPoints,
+      detail: `${pastFailures} previous failed/rolled-back deployment${pastFailures === 1 ? '' : 's'} recorded for ${input.service}.`,
+    });
+    factors.push({
+      factor: `${pastFailures} prior failed/rolled-back release${pastFailures === 1 ? '' : 's'} on ${input.service}`,
+      impact: historyPoints >= 12 ? 'high' : 'medium',
+      points: historyPoints,
+      explanation: 'Repeated failures on the same service increase operational risk for subsequent changes.',
+    });
+  }
+
+  // Open / recent incidents for this service
+  const matchingIncidents = (input.recentIncidents || []).filter(
+    (inc) => inc.service.toLowerCase().trim() === serviceNorm
+  );
+  const unresolvedCritical = matchingIncidents.filter(
+    (inc) => inc.status !== 'resolved' && (inc.severity === 'critical' || inc.severity === 'high')
+  ).length;
+  let incidentPoints = 0;
+  if (matchingIncidents.length > 0) {
+    incidentPoints = Math.min(16, unresolvedCritical * 8 + (matchingIncidents.length - unresolvedCritical) * 3);
+    if (incidentPoints > 0) {
+      breakdown.push({
+        category: 'incidents',
+        label: `Incident history on ${input.service} (${matchingIncidents.length})`,
+        points: incidentPoints,
+        detail: `${unresolvedCritical} unresolved high/critical incident${unresolvedCritical === 1 ? '' : 's'} associated with this service.`,
+      });
+      factors.push({
+        factor: `${matchingIncidents.length} incident${matchingIncidents.length === 1 ? '' : 's'} linked to ${input.service}`,
+        impact: unresolvedCritical > 0 ? 'high' : 'medium',
+        points: incidentPoints,
+        explanation:
+          unresolvedCritical > 0
+            ? 'Deploying while high-severity incidents remain unresolved compounds blast radius.'
+            : 'Past incident frequency highlights sensitive operational areas.',
+      });
+    }
+  }
+
+  const withoutMemoryScore = Math.min(72, Math.max(6, staticScore));
   const withoutMemoryLevel = scoreToRiskLevel(withoutMemoryScore);
 
-  // Memory-backed signal
   const highMatches = input.recalledMemories.filter((m) => m.score >= 0.45);
   const memoryPoints =
     input.recalledMemories.length === 0
       ? 0
-      : Math.min(34, 14 + highMatches.length * 10 + Math.max(0, input.recalledMemories.length - highMatches.length) * 4);
+      : Math.min(28, 10 + highMatches.length * 8 + Math.max(0, input.recalledMemories.length - highMatches.length) * 3);
 
   if (input.recalledMemories.length > 0) {
+    breakdown.push({
+      category: 'memory',
+      label: `Recalled memory matches (${input.recalledMemories.length})`,
+      points: memoryPoints,
+      detail: `Matched from ${input.memorySource === 'local-demo' ? 'local workspace memory' : 'Hindsight'}.`,
+    });
     factors.unshift({
       factor: `${input.recalledMemories.length} matching historical incident${input.recalledMemories.length === 1 ? '' : 's'} recalled`,
-      impact: memoryPoints >= 20 ? 'high' : 'medium',
+      impact: memoryPoints >= 18 ? 'high' : 'medium',
       points: memoryPoints,
       explanation: `Retrieved from ${input.memorySource === 'local-demo' ? 'the local demo memory bank' : 'Hindsight'} based on service, infrastructure, and failure-pattern similarity.`,
     });
   }
 
-  const evidenceScore = Math.min(96, Math.max(8, staticScore + memoryPoints));
+  const hasInputs =
+    Boolean(input.infraChanges?.trim()) ||
+    Boolean(input.configChanges?.trim()) ||
+    hasErrorLog;
+  const hasHistory =
+    input.recalledMemories.length > 0 ||
+    sameServiceDeps.length > 0 ||
+    matchingIncidents.length > 0;
+  const limitedAssessment = !hasInputs && !hasHistory && matchedKeywordCount === 0;
+
+  if (limitedAssessment) {
+    breakdown.push({
+      category: 'baseline',
+      label: 'Limited evidence notice',
+      points: 0,
+      detail: 'No change details, error logs, or historical incidents were provided for this release.',
+    });
+  }
+
+  const evidenceScore = Math.min(96, Math.max(6, staticScore + historyPoints + incidentPoints + memoryPoints));
   const riskLevel = scoreToRiskLevel(evidenceScore);
+  const deploymentReadiness: 'proceed' | 'proceed_with_guardrails' | 'hold_review' =
+    riskLevel === 'critical' ? 'hold_review' : riskLevel === 'high' || riskLevel === 'moderate' ? 'proceed_with_guardrails' : 'proceed';
 
   const missedInsights = input.recalledMemories.slice(0, 3).map((m) => {
     if (m.rootCause) return `Past root cause (${m.service || 'service'}): ${m.rootCause}`;
@@ -219,6 +329,13 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
     }
   }
 
+  if (unresolvedCritical > 0) {
+    mitigations.push({
+      action: `Review and stabilize the ${unresolvedCritical} open high/critical incident(s) on ${input.service} before promoting.`,
+      priority: 'critical',
+      whyItMatters: 'Shipping new changes during an active incident obscures root cause and prolongs recovery.',
+    });
+  }
   if (/(migration|schema|alter table|backfill)/i.test(combinedText)) {
     mitigations.push({
       action: 'Split schema migration into expand-and-contract steps and verify lock timeout before deploy.',
@@ -248,17 +365,19 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
     });
   }
 
-  const headline =
-    input.recalledMemories.length > 0
-      ? `Elevated ${riskLevel} risk detected for ${input.service} ${input.version} based on ${input.recalledMemories.length} historical pattern${input.recalledMemories.length === 1 ? '' : 's'}.`
+  const headline = limitedAssessment
+    ? `Limited baseline assessment for ${input.service} ${input.version} — add infra/config changes or logs for deeper scoring.`
+    : input.recalledMemories.length > 0 || pastFailures > 0
+      ? `Elevated ${riskLevel} risk detected for ${input.service} ${input.version} (${input.recalledMemories.length} memory match${input.recalledMemories.length === 1 ? '' : 'es'}, ${pastFailures} prior failure${pastFailures === 1 ? '' : 's'}).`
       : `Baseline ${riskLevel} risk assessment for ${input.service} ${input.version} (no closely matching prior incidents recalled yet).`;
 
-  const reasoningSummary =
-    input.recalledMemories.length > 0
-      ? `Without historical memory, this change scores ${withoutMemoryScore}/100 (${withoutMemoryLevel}) from change keywords alone. After recalling ${input.recalledMemories.length} related incident${input.recalledMemories.length === 1 ? '' : 's'}, the evidence-based score rises to ${evidenceScore}/100 (${riskLevel}) because similar changes have previously triggered production regressions.`
+  const reasoningSummary = limitedAssessment
+    ? `Insufficient change context or incident history exists to produce a high-confidence risk score. Static environment baseline yields ${evidenceScore}/100 (${riskLevel}).`
+    : input.recalledMemories.length > 0 || historyPoints > 0 || incidentPoints > 0
+      ? `Without historical context, static analysis scores ${withoutMemoryScore}/100 (${withoutMemoryLevel}). Incorporating ${input.recalledMemories.length} recalled memor${input.recalledMemories.length === 1 ? 'y' : 'ies'}, ${pastFailures} prior failure${pastFailures === 1 ? '' : 's'}, and ${matchingIncidents.length} linked incident${matchingIncidents.length === 1 ? '' : 's'} raises the evidence score to ${evidenceScore}/100 (${riskLevel}).`
       : `Static change analysis yields ${evidenceScore}/100 (${riskLevel}). Once deployment outcomes are retained in Hindsight, future assessments for ${input.service} will surface matching root causes automatically.`;
 
-  const withoutMemorySummary = `Evaluated solely from environment (${input.environment}) and change keywords without prior incident context. Blind to past regressions on ${input.service}.`;
+  const withoutMemorySummary = `Evaluated solely from environment (${input.environment}) and change keywords without prior incident or deployment history.`;
 
   return {
     evidenceScore,
@@ -267,8 +386,11 @@ export function evaluateDeterministicRisk(input: DeterministicRiskInput): {
     withoutMemoryLevel,
     withoutMemorySummary,
     missedInsights,
-    contributingFactors: factors.slice(0, 6),
-    mitigations: mitigations.slice(0, 5),
+    contributingFactors: factors.slice(0, 7),
+    calculationBreakdown: breakdown,
+    limitedAssessment,
+    deploymentReadiness,
+    mitigations: mitigations.slice(0, 6),
     headline,
     reasoningSummary,
   };
@@ -300,7 +422,7 @@ export function buildLocalReflection(
     .join(', ');
 
   return [
-    `Reflection (local demo mode — connect Hindsight Cloud for semantic graph reflection):`,
+    `Reflection (local workspace mode — connect Hindsight Cloud for semantic graph reflection):`,
     `Query: "${query}"`,
     `Analyzed ${retainMemories.length} retained incident record${retainMemories.length === 1 ? '' : 's'}. Most frequently referenced services: ${topServices}.`,
     rootCauses.length > 0 ? `Recurring root causes:\n- ${rootCauses.join('\n- ')}` : '',

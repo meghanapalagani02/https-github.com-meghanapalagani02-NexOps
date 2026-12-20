@@ -26,11 +26,11 @@ Every dashboard view directly supports this loop:
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, Recharts, Lucide React (built to `dist/` via Vite)
 - **Local / Standalone Backend:** Express (`server.ts`) mounting Vite middleware in development and serving `dist/` in production
 - **Vercel Serverless Backend:** `api/index.ts` wraps the same Express `apiRouter` as a stateless Node.js serverless function configured by `vercel.json`
-- **Auth & Persistence:** Firebase Authentication (Google Sign-In + Email/Password + Reset) and Cloud Firestore (`users/{uid}/...` strictly owner-scoped via `firestore.rules`)
-- **API Route Protection:** Server-side Firebase ID token verification using Google public JWKS and Node `crypto`
-- **Memory Engine:** Official `@vectorize-io/hindsight-client` SDK (Hindsight Cloud default, optional self-hosted URL)
-- **LLM Provider:** Groq OpenAI-compatible Chat Completions API (`https://api.groq.com/openai/v1/chat/completions`) with honest evidence-based fallback when `GROQ_API_KEY` is missing or rate-limited
-- **Problem Analyzer:** Server-side public URL and GitHub reader with strict public-address validation, paired with Hindsight recall and Groq explanation
+- **Auth & Persistence:** Firebase Authentication (Google Sign-In + Email/Password + Reset) and Cloud Firestore (`users/{uid}/...` strictly owner-scoped via `firestore.rules`) across 10 collections: `users`, `projects`, `deployments`, `incidents`, `memoryLogs`, `agentMessages`, `problemAnalyses`, `riskAssessments`, `memoryReferences`, and `activityLogs`
+- **API Route Protection:** Server-side Firebase ID token verification using Google public JWKS and Node `crypto`, per-user AI rate limiting, structured secret-scrubbed logging, and strict CORS
+- **Memory Engine:** Official `@vectorize-io/hindsight-client` SDK (Hindsight Cloud default, optional self-hosted URL) with honest fallback to local Firestore mirror when unconfigured
+- **LLM Provider:** Groq OpenAI-compatible Chat Completions API (`https://api.groq.com/openai/v1/chat/completions`) with transient retry, Zod JSON validation, and honest evidence-based fallback when `GROQ_API_KEY` is missing or rate-limited
+- **Problem & GitHub Analyzer:** Server-side public URL and GitHub repository reader (`POST /api/github/analyze`, `POST /api/problem/analyze`) with strict SSRF public-address validation, paired with Hindsight recall and Groq explanation
 
 ---
 
@@ -80,10 +80,11 @@ Configure these in **Vercel → Project Settings → Environment Variables** (or
 
 ```bash
 npm install
-npm run dev      # Starts Express + Vite on http://localhost:3000
-npm run lint     # Runs TypeScript type-checking
-npm run build    # Builds production frontend bundle to dist/
-npm start        # Starts production server on port 3000
+npm run dev                  # Starts Express + Vite on http://localhost:3000
+npm run lint                 # Runs TypeScript type-checking
+npx tsx --test tests/nexops.test.ts  # Runs automated backend & security tests
+npm run build                # Builds production frontend bundle to dist/
+npm start                    # Starts production server on port 3000
 ```
 
 ---

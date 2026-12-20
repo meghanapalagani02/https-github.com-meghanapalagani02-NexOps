@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth'
 import { auth } from './lib/firebase'
+import { detectAuthProvider, isPasswordUserUnverified } from './lib/authValidation'
 import { apiGet, apiPost } from './lib/api'
 import {
   clearSyntheticDemoData,
@@ -8,14 +9,22 @@ import {
   createDeployment,
   createIncident,
   createMemoryLog,
+  createMemoryReference,
   createProblemAnalysis,
+  createProject,
+  createRiskAssessment,
   deleteProblemAnalysis,
+  deleteProject,
   ensureUserProfile,
+  loadActivityLogs,
   loadAgentMessages,
   loadDeployments,
   loadIncidents,
   loadMemoryLogs,
   loadProblemAnalyses,
+  loadProjects,
+  loadRiskAssessments,
+  logActivity,
   seedSyntheticDemoWorkspace,
   updateDeployment,
   updateIncident,
@@ -41,8 +50,10 @@ import { RiskAnalysisView } from './components/RiskAnalysisView'
 import { SettingsView } from './components/SettingsView'
 import { CaseStudyModal } from './components/CaseStudyModal'
 import type {
+  ActivityLogRecord,
   AgentChatMessage,
   DeploymentRecord,
+  ExplanationMode,
   GroqModelId,
   IncidentRecord,
   IntegrationStatus,
@@ -50,6 +61,8 @@ import type {
   MemorySource,
   ProblemAnalysisRecord,
   ProblemAnalysisResult,
+  ProjectRecord,
+  RiskAssessmentRecord,
   RiskAssessmentResult,
 } from '../shared/types.ts'
 
@@ -176,15 +189,22 @@ export default function App() {
   const [showIntro, setShowIntro] = useState(true)
   const [user, setUser] = useState<User | null>(null)
   const [authReady, setAuthReady] = useState(false)
+  const [authVersion, setAuthVersion] = useState(0)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
   const [profile, setProfile] = useState<UserProfileData | null>(null)
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([])
   const [incidents, setIncidents] = useState<IncidentRecord[]>([])
   const [memoryLogs, setMemoryLogs] = useState<MemoryLogRecord[]>([])
   const [messages, setMessages] = useState<AgentChatMessage[]>([])
   const [savedAnalyses, setSavedAnalyses] = useState<ProblemAnalysisRecord[]>([])
+  const [projects, setProjects] = useState<ProjectRecord[]>([])
+  const [riskHistory, setRiskHistory] = useState<RiskAssessmentRecord[]>([])
+  const [activityLogs, setActivityLogs] = useState<ActivityLogRecord[]>([])
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null)
 
   const [selectedDeployment, setSelectedDeployment] = useState<DeploymentRecord | null>(null)
+  const [agentAnalysisContext, setAgentAnalysisContext] = useState<ProblemAnalysisResult | null>(null)
+  const [showOnboarding, setShowOnboarding] = useState(false)
   const [caseStudyOpen, setCaseStudyOpen] = useState(false)
   const [seeding, setSeeding] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
@@ -202,8 +222,10 @@ export default function App() {
     return () => unsub()
   }, [])
 
+  const isUnverifiedPasswordUser = Boolean(user && isPasswordUserUnverified(user))
+
   useEffect(() => {
-    if (!showIntro && user) {
+    if (!showIntro && user && !isUnverifiedPasswordUser) {
       startLenis()
       return () => {
         stopLenis()
@@ -211,7 +233,7 @@ export default function App() {
     }
     stopLenis()
     return undefined
-  }, [showIntro, user])
+  }, [showIntro, user, isUnverifiedPasswordUser])
 
   const refreshIntegrations = useCallback(async () => {
     try {
@@ -224,33 +246,57 @@ export default function App() {
 
   const loadWorkspace = useCallback(async (u: User) => {
     try {
-      const prof = await ensureUserProfile(u.uid, u.email || '', u.displayName || undefined)
+      const providerMeta = detectAuthProvider(u)
+      const prof = await ensureUserProfile(
+        u.uid,
+        u.email || '',
+        u.displayName || undefined,
+        u.photoURL || undefined,
+        {
+          authProvider: providerMeta.authProvider,
+          googleProviderId: providerMeta.googleProviderId,
+          emailVerified: u.emailVerified,
+        }
+      )
+      if (prof.accountStatus === 'disabled') {
+        setAuthNotice('This account has been disabled. Contact support for assistance.')
+        await signOut(auth)
+        return
+      }
       setProfile(prof)
-      const [deps, incs, mems, msgs, analyses] = await Promise.all([
+      if (!prof.onboardingCompleted) setShowOnboarding(true)
+      const [deps, incs, mems, msgs, analyses, projs, risks, logs] = await Promise.all([
         loadDeployments(u.uid),
         loadIncidents(u.uid),
         loadMemoryLogs(u.uid),
         loadAgentMessages(u.uid),
         loadProblemAnalyses(u.uid),
+        loadProjects(u.uid).catch(() => []),
+        loadRiskAssessments(u.uid).catch(() => []),
+        loadActivityLogs(u.uid).catch(() => []),
       ])
       setDeployments(deps)
       setIncidents(incs)
       setMemoryLogs(mems)
       setMessages(msgs)
       setSavedAnalyses(analyses)
+      setProjects(projs)
+      setRiskHistory(risks)
+      setActivityLogs(logs)
     } catch (err) {
       console.error('Failed to load workspace:', err)
     }
   }, [])
 
   useEffect(() => {
-    if (!user) return
+    if (!user || isUnverifiedPasswordUser) return
     void loadWorkspace(user)
     void refreshIntegrations()
-  }, [user, loadWorkspace, refreshIntegrations])
+  }, [user, isUnverifiedPasswordUser, authVersion, loadWorkspace, refreshIntegrations])
 
   const bankId = profile?.hindsightBankId || 'nexops-pipeline-agent'
   const preferredModel: GroqModelId = profile?.preferredGroqModel || 'openai/gpt-oss-120b'
+  const explanationMode: ExplanationMode = profile?.explanationMode || 'beginner'
   const hasSynthetic =
     deployments.some((d) => d.isSynthetic) ||
     incidents.some((i) => i.isSynthetic) ||
@@ -285,7 +331,14 @@ export default function App() {
     payload: Omit<DeploymentRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
   ) => {
     if (!user) return
-    await createDeployment(user.uid, payload)
+    const id = await createDeployment(user.uid, payload)
+    await logActivity(user.uid, {
+      action: 'create',
+      resource: 'deployment',
+      resourceId: id,
+      status: 'ok',
+      detail: `${payload.service} ${payload.version}`,
+    })
     await loadWorkspace(user)
     notify(`Recorded deployment ${payload.service} ${payload.version}.`)
   }
@@ -293,13 +346,20 @@ export default function App() {
   const handleUpdateDeployment = async (id: string, updates: Partial<DeploymentRecord>) => {
     if (!user) return
     await updateDeployment(user.uid, id, updates)
+    await logActivity(user.uid, {
+      action: 'update',
+      resource: 'deployment',
+      resourceId: id,
+      status: 'ok',
+      detail: updates.status ? `status=${updates.status}` : undefined,
+    })
     await loadWorkspace(user)
     notify('Updated deployment record.')
   }
 
   const handleRetainDeployment = async (dep: DeploymentRecord) => {
     if (!user) return
-    const res = await apiPost<{ source: MemorySource; documentId?: string }>(
+    const res = await apiPost<{ ok: boolean; connected?: boolean; source: MemorySource; documentId?: string; liveError?: string }>(
       '/api/hindsight/retain',
       {
         bankId,
@@ -314,7 +374,8 @@ export default function App() {
         tags: ['deployment', dep.service, dep.environment],
       }
     )
-    if (res.source !== 'local-demo') {
+    const liveOk = Boolean(res.connected && res.source !== 'local-demo')
+    if (liveOk) {
       await updateDeployment(user.uid, dep.id, {
         retainedInHindsight: true,
         hindsightDocumentId: res.documentId,
@@ -335,11 +396,27 @@ export default function App() {
       hindsightDocumentId: res.documentId,
       isSynthetic: dep.isSynthetic,
     })
+    await createMemoryReference(user.uid, {
+      projectId: dep.projectId,
+      deploymentId: dep.id,
+      hindsightBankId: bankId,
+      hindsightDocumentId: res.documentId,
+      memoryCategory: 'deployment',
+      source: res.source,
+      summary: `${dep.service} ${dep.version} (${dep.status})`,
+    }).catch(() => {})
+    await logActivity(user.uid, {
+      action: 'retain',
+      resource: 'deployment',
+      resourceId: dep.id,
+      status: liveOk ? 'ok' : 'warning',
+      detail: liveOk ? `Hindsight (${res.source})` : 'Local Firestore mirror only',
+    })
     await loadWorkspace(user)
     notify(
-      res.source === 'local-demo'
-        ? `Logged ${dep.service} ${dep.version} locally (connect Hindsight for cloud retain).`
-        : `Retained ${dep.service} ${dep.version} to Hindsight (${res.source}).`
+      liveOk
+        ? `Retained ${dep.service} ${dep.version} to Hindsight (${res.source}).`
+        : res.liveError || `Logged ${dep.service} ${dep.version} locally (Hindsight Cloud not connected).`
     )
   }
 
@@ -347,29 +424,53 @@ export default function App() {
     payload: Omit<IncidentRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
   ) => {
     if (!user) return
-    await createIncident(user.uid, payload)
+    const id = await createIncident(user.uid, payload)
+    await logActivity(user.uid, {
+      action: 'create',
+      resource: 'incident',
+      resourceId: id,
+      status: 'ok',
+      detail: payload.title,
+    })
     await loadWorkspace(user)
     notify(`Logged incident "${payload.title}".`)
   }
 
+  const handleUpdateIncident = async (id: string, updates: Partial<IncidentRecord>) => {
+    if (!user) return
+    await updateIncident(user.uid, id, updates)
+    await logActivity(user.uid, {
+      action: 'update',
+      resource: 'incident',
+      resourceId: id,
+      status: 'ok',
+      detail: updates.status ? `status=${updates.status}` : undefined,
+    })
+    await loadWorkspace(user)
+    notify('Updated incident.')
+  }
+
   const handleRetainIncident = async (inc: IncidentRecord) => {
     if (!user) return
-    const res = await apiPost<{ source: MemorySource; documentId?: string }>(
-      '/api/hindsight/retain',
-      {
-        bankId,
-        service: inc.service,
-        environment: inc.environment,
-        outcome: 'failed',
-        summary: inc.title,
-        rootCause: inc.rootCause,
-        impact: inc.errorSummary,
-        resolution: inc.resolution,
-        preventiveAction: inc.lessonsLearned,
-        tags: ['incident', inc.service, inc.severity],
-      }
-    )
-    if (res.source !== 'local-demo') {
+    const res = await apiPost<{
+      source: MemorySource
+      documentId?: string
+      connected?: boolean
+      liveError?: string
+    }>('/api/hindsight/retain', {
+      bankId,
+      service: inc.service,
+      environment: inc.environment,
+      outcome: 'failed',
+      summary: inc.title,
+      rootCause: inc.rootCause,
+      impact: inc.errorSummary,
+      resolution: inc.resolution,
+      preventiveAction: inc.lessonsLearned,
+      tags: ['incident', inc.service, inc.severity],
+    })
+    const liveOk = Boolean(res.connected && res.source !== 'local-demo')
+    if (liveOk) {
       await updateIncident(user.uid, inc.id, {
         retainedInHindsight: true,
         hindsightDocumentId: res.documentId,
@@ -388,11 +489,27 @@ export default function App() {
       hindsightDocumentId: res.documentId,
       isSynthetic: inc.isSynthetic,
     })
+    await createMemoryReference(user.uid, {
+      projectId: inc.projectId,
+      incidentId: inc.id,
+      hindsightBankId: bankId,
+      hindsightDocumentId: res.documentId,
+      memoryCategory: 'incident',
+      source: res.source,
+      summary: inc.title,
+    }).catch(() => {})
+    await logActivity(user.uid, {
+      action: 'retain',
+      resource: 'incident',
+      resourceId: inc.id,
+      status: liveOk ? 'ok' : 'warning',
+      detail: liveOk ? `Hindsight (${res.source})` : 'Local Firestore mirror only',
+    })
     await loadWorkspace(user)
     notify(
-      res.source === 'local-demo'
-        ? `Recorded incident locally (connect Hindsight for cloud retain).`
-        : `Retained incident to Hindsight (${res.source}).`
+      liveOk
+        ? `Retained incident to Hindsight (${res.source}).`
+        : res.liveError || `Recorded incident locally (Hindsight Cloud not connected).`
     )
   }
 
@@ -421,17 +538,20 @@ export default function App() {
 
   const handleRetainNote = async (summary: string, service?: string) => {
     if (!user) return
-    const res = await apiPost<{ source: MemorySource; documentId?: string }>(
-      '/api/hindsight/retain',
-      {
-        bankId,
-        service: service || 'pipeline-agent',
-        environment: 'production',
-        outcome: 'note',
-        summary,
-        tags: ['agent-insight'],
-      }
-    )
+    const res = await apiPost<{
+      source: MemorySource
+      documentId?: string
+      connected?: boolean
+      liveError?: string
+    }>('/api/hindsight/retain', {
+      bankId,
+      service: service || 'pipeline-agent',
+      environment: 'production',
+      outcome: 'note',
+      summary,
+      tags: ['agent-insight'],
+    })
+    const liveOk = Boolean(res.connected && res.source !== 'local-demo')
     await createMemoryLog(user.uid, {
       operation: 'retain',
       bankId,
@@ -443,31 +563,137 @@ export default function App() {
       hindsightDocumentId: res.documentId,
       isSynthetic: false,
     })
+    await createMemoryReference(user.uid, {
+      hindsightBankId: bankId,
+      hindsightDocumentId: res.documentId,
+      memoryCategory: 'insight',
+      source: res.source,
+      summary: summary.slice(0, 200),
+    }).catch(() => {})
+    await logActivity(user.uid, {
+      action: 'retain',
+      resource: 'agentNote',
+      status: liveOk ? 'ok' : 'warning',
+      detail: liveOk ? `Hindsight (${res.source})` : 'Local Firestore mirror only',
+    })
     await loadWorkspace(user)
-    notify('Retained agent insight to memory.')
-  }
-
-  const handleSaveRiskScore = async (
-    id: string,
-    score: number,
-    level: RiskAssessmentResult['riskLevel']
-  ) => {
-    if (!user) return
-    await updateDeployment(user.uid, id, { riskScore: score, riskLevel: level })
-    setDeployments((prev) =>
-      prev.map((d) => (d.id === id ? { ...d, riskScore: score, riskLevel: level } : d))
+    notify(
+      liveOk
+        ? `Retained agent insight to Hindsight (${res.source}).`
+        : res.liveError || 'Saved agent insight locally (Hindsight Cloud not connected).'
     )
   }
 
-  const handleSavePreferences = async (nextBank: string, nextModel: GroqModelId) => {
+  const handleSaveRiskScore = async (
+    dep: DeploymentRecord,
+    result: RiskAssessmentResult
+  ) => {
+    if (!user) return
+    await updateDeployment(user.uid, dep.id, {
+      riskScore: result.evidenceScore,
+      riskLevel: result.riskLevel,
+    })
+    const riskId = await createRiskAssessment(user.uid, {
+      projectId: dep.projectId,
+      deploymentId: dep.id,
+      service: dep.service,
+      version: dep.version,
+      environment: dep.environment,
+      riskScore: result.evidenceScore,
+      riskCategory: result.riskLevel,
+      identifiedRisks: result.contributingFactors.map((f) => f.factor),
+      mitigationRecommendations: result.mitigations.map((m) => m.action),
+      calculationBreakdown: result.calculationBreakdown,
+      limitedAssessment: Boolean(result.limitedAssessment),
+      aiProvider: result.aiProvider,
+      modelUsed: result.modelUsed,
+      memorySource: result.memorySource,
+      memoryUsedCount: result.memoryUsedCount,
+      headline: result.headline,
+    })
+    await logActivity(user.uid, {
+      action: 'assess',
+      resource: 'riskAssessment',
+      resourceId: riskId,
+      status: 'ok',
+      detail: `${dep.service} ${dep.version} -> ${result.evidenceScore}% (${result.riskLevel})`,
+    })
+    setDeployments((prev) =>
+      prev.map((d) =>
+        d.id === dep.id ? { ...d, riskScore: result.evidenceScore, riskLevel: result.riskLevel } : d
+      )
+    )
+    const [risks, logs] = await Promise.all([
+      loadRiskAssessments(user.uid).catch(() => riskHistory),
+      loadActivityLogs(user.uid).catch(() => activityLogs),
+    ])
+    setRiskHistory(risks)
+    setActivityLogs(logs)
+  }
+
+  const handleCreateProject = async (
+    payload: Omit<ProjectRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+  ) => {
+    if (!user) return
+    const id = await createProject(user.uid, payload)
+    await logActivity(user.uid, {
+      action: 'create',
+      resource: 'project',
+      resourceId: id,
+      status: 'ok',
+      detail: payload.name,
+    })
+    await loadWorkspace(user)
+    notify(`Created project "${payload.name}".`)
+  }
+
+  const handleDeleteProject = async (id: string) => {
+    if (!user) return
+    await deleteProject(user.uid, id)
+    await logActivity(user.uid, {
+      action: 'delete',
+      resource: 'project',
+      resourceId: id,
+      status: 'ok',
+    })
+    setProjects((prev) => prev.filter((p) => p.id !== id))
+    notify('Removed project.')
+  }
+
+  const handleSavePreferences = async (
+    nextBank: string,
+    nextModel: GroqModelId,
+    nextMode: ExplanationMode = explanationMode
+  ) => {
     if (!user) return
     await updateUserPreferences(user.uid, {
       hindsightBankId: nextBank,
       preferredGroqModel: nextModel,
+      explanationMode: nextMode,
     })
     setProfile((prev) =>
-      prev ? { ...prev, hindsightBankId: nextBank, preferredGroqModel: nextModel } : prev
+      prev
+        ? {
+            ...prev,
+            hindsightBankId: nextBank,
+            preferredGroqModel: nextModel,
+            explanationMode: nextMode,
+          }
+        : prev
     )
+  }
+
+  const handleChangeExplanationMode = async (nextMode: ExplanationMode) => {
+    setProfile((prev) => (prev ? { ...prev, explanationMode: nextMode } : prev))
+    if (!user) return
+    await updateUserPreferences(user.uid, { explanationMode: nextMode }).catch(() => {})
+  }
+
+  const handleDismissOnboarding = async () => {
+    setShowOnboarding(false)
+    setProfile((prev) => (prev ? { ...prev, onboardingCompleted: true } : prev))
+    if (!user) return
+    await updateUserPreferences(user.uid, { onboardingCompleted: true }).catch(() => {})
   }
 
   const handleSaveAnalysis = async (
@@ -529,7 +755,8 @@ export default function App() {
       tags: Array.from(new Set(['problem-analyzer', ...(analysis.suggestedTags || [])])).slice(0, 10),
     })
 
-    if (savedId && res.source !== 'local-demo') {
+    const liveOk = Boolean(res.connected && res.source !== 'local-demo')
+    if (savedId && liveOk) {
       await updateProblemAnalysis(user.uid, savedId, {
         retainedInHindsight: true,
         hindsightDocumentId: res.documentId,
@@ -551,6 +778,23 @@ export default function App() {
       isSynthetic: false,
     })
 
+    await createMemoryReference(user.uid, {
+      analysisId: savedId,
+      hindsightBankId: bankId,
+      hindsightDocumentId: res.documentId,
+      memoryCategory: 'analysis',
+      source: res.source,
+      summary: summaryText.slice(0, 200),
+    }).catch(() => {})
+
+    await logActivity(user.uid, {
+      action: 'retain',
+      resource: 'problemAnalysis',
+      resourceId: savedId,
+      status: liveOk ? 'ok' : 'warning',
+      detail: liveOk ? `Hindsight (${res.source})` : 'Local Firestore mirror only',
+    })
+
     await loadWorkspace(user)
     return res
   }
@@ -558,11 +802,17 @@ export default function App() {
   const handleSignOut = async () => {
     await signOut(auth)
     setProfile(null)
+    setProjects([])
     setDeployments([])
     setIncidents([])
     setMemoryLogs([])
     setMessages([])
     setSavedAnalyses([])
+    setRiskHistory([])
+    setActivityLogs([])
+    setSelectedDeployment(null)
+    setAgentAnalysisContext(null)
+    setShowOnboarding(false)
   }
 
   // Cinematic Laser Engrave intro (no Skip Intro option)
@@ -582,8 +832,19 @@ export default function App() {
     )
   }
 
-  if (!user) {
-    return <PipLogin onReplayIntro={() => setShowIntro(true)} />
+  if (!user || isUnverifiedPasswordUser) {
+    return (
+      <PipLogin
+        onReplayIntro={() => setShowIntro(true)}
+        unverifiedUser={isUnverifiedPasswordUser ? user : null}
+        initialNotice={authNotice}
+        onClearInitialNotice={() => setAuthNotice(null)}
+        onEmailVerified={(verifiedUser) => {
+          setUser(verifiedUser)
+          setAuthVersion((v) => v + 1)
+        }}
+      />
+    )
   }
 
   return (
@@ -607,6 +868,11 @@ export default function App() {
             onSeedDemo={handleSeedDemo}
             seeding={seeding}
             hasSynthetic={hasSynthetic}
+            projectsCount={projects.length}
+            savedAnalysesCount={savedAnalyses.length}
+            activityCount={activityLogs.length}
+            showOnboarding={showOnboarding}
+            onDismissOnboarding={() => void handleDismissOnboarding()}
           />
 
           <DeploymentsView
@@ -636,13 +902,20 @@ export default function App() {
             incidents={incidents}
             onCreateIncident={handleCreateIncident}
             onRetainIncident={handleRetainIncident}
+            onUpdateIncident={handleUpdateIncident}
           />
 
           <ProblemAnalyzerView
             bankId={bankId}
             preferredModel={preferredModel}
+            explanationMode={explanationMode}
             memoryLogs={memoryLogs}
             savedAnalyses={savedAnalyses}
+            onChangeExplanationMode={(m) => void handleChangeExplanationMode(m)}
+            onAskAssistant={(analysis) => {
+              setAgentAnalysisContext(analysis)
+              scrollToTarget('#agent')
+            }}
             onSaveAnalysis={handleSaveAnalysis}
             onDeleteAnalysis={handleDeleteAnalysis}
             onRetainAnalysis={handleRetainAnalysis}
@@ -651,11 +924,15 @@ export default function App() {
           <AgentView
             bankId={bankId}
             preferredModel={preferredModel}
+            explanationMode={explanationMode}
             integrations={integrations}
             deployments={deployments}
             memoryLogs={memoryLogs}
             messages={messages}
             selectedDeployment={selectedDeployment}
+            analysisContext={agentAnalysisContext}
+            onChangeExplanationMode={(m) => void handleChangeExplanationMode(m)}
+            onClearAnalysisContext={() => setAgentAnalysisContext(null)}
             onSaveMessage={handleSaveMessage}
             onRetainNote={handleRetainNote}
           />
@@ -664,19 +941,46 @@ export default function App() {
             bankId={bankId}
             preferredModel={preferredModel}
             deployments={deployments}
+            incidents={incidents}
             memoryLogs={memoryLogs}
+            riskHistory={riskHistory}
             onSaveRiskScore={handleSaveRiskScore}
           />
 
           <SettingsView
             bankId={bankId}
             preferredModel={preferredModel}
+            explanationMode={explanationMode}
             integrations={integrations}
             userEmail={user.email}
+            displayName={profile?.displayName || user.displayName}
+            photoURL={profile?.photoURL || user.photoURL}
+            role={profile?.role}
+            accountStatus={profile?.accountStatus}
+            authProvider={detectAuthProvider(user).authProvider}
+            emailVerified={user.emailVerified}
+            createdAtIso={profile?.createdAtIso}
+            lastLoginAtIso={profile?.lastLoginAtIso}
+            projects={projects}
+            activityLogs={activityLogs}
             onSavePreferences={handleSavePreferences}
+            onCreateProject={handleCreateProject}
+            onDeleteProject={handleDeleteProject}
             onRefreshStatus={refreshIntegrations}
+            onRefreshAuthProfile={async () => {
+              if (auth.currentUser) {
+                await auth.currentUser.reload()
+                setUser(auth.currentUser)
+                setAuthVersion((v) => v + 1)
+                await loadWorkspace(auth.currentUser)
+              }
+            }}
             onSeedDemo={handleSeedDemo}
             onClearDemo={handleClearDemo}
+            onOpenOnboarding={() => {
+              setShowOnboarding(true)
+              scrollToTarget('#overview')
+            }}
             onReplayIntro={() => setShowIntro(true)}
             onSignOut={() => void handleSignOut()}
           />

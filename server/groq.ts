@@ -1,7 +1,10 @@
+import type { z } from 'zod';
+import { scrubSecrets } from './security.ts';
 import type { GroqModelId } from '../shared/types.ts';
 
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 export const SUPPORTED_GROQ_MODELS: GroqModelId[] = ['openai/gpt-oss-120b', 'qwen/qwen3-32b'];
+const MAX_RETRIES_PER_MODEL = 2;
 
 export function getGroqEnvConfig(): {
   apiKey: string;
@@ -42,6 +45,25 @@ export interface GroqCompletionResult {
   error?: string;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function parseJsonWithSchema<T>(raw: string, schema: z.ZodType<T>): T | null {
+  try {
+    const cleaned = raw
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    const parsed: unknown = JSON.parse(cleaned);
+    const result = schema.safeParse(parsed);
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function callGroqChat(
   messages: GroqMessage[],
   options?: { model?: string; temperature?: number; maxTokens?: number; jsonMode?: boolean }
@@ -60,6 +82,11 @@ export async function callGroqChat(
     };
   }
 
+  const sanitizedMessages: GroqMessage[] = messages.map((m) => ({
+    role: m.role,
+    content: scrubSecrets(m.content),
+  }));
+
   const candidates: GroqModelId[] = [
     primaryModel,
     ...SUPPORTED_GROQ_MODELS.filter((m) => m !== primaryModel),
@@ -68,60 +95,78 @@ export async function callGroqChat(
   let lastError = 'Groq request failed.';
 
   for (const model of candidates) {
-    try {
-      const body: Record<string, unknown> = {
-        model,
-        messages,
-        temperature: options?.temperature ?? 0.2,
-        max_tokens: options?.maxTokens ?? 900,
-      };
-      if (options?.jsonMode) {
-        body.response_format = { type: 'json_object' };
-      }
+    for (let attempt = 0; attempt <= MAX_RETRIES_PER_MODEL; attempt++) {
+      try {
+        const body: Record<string, unknown> = {
+          model,
+          messages: sanitizedMessages,
+          temperature: options?.temperature ?? 0.2,
+          max_tokens: options?.maxTokens ?? 900,
+        };
+        if (options?.jsonMode) {
+          body.response_format = { type: 'json_object' };
+        }
 
-      const res = await fetch(GROQ_API_URL, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${cfg.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(22000),
-      });
+        const res = await fetch(GROQ_API_URL, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(22000),
+        });
 
-      if (!res.ok) {
-        const text = await res.text().catch(() => '');
-        if (res.status === 429) {
-          lastError = `Groq rate limit reached on ${model}.`;
+        if (!res.ok) {
+          const text = scrubSecrets((await res.text().catch(() => '')).slice(0, 220));
+          const isTransient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+          if (isTransient && attempt < MAX_RETRIES_PER_MODEL) {
+            lastError = `Groq transient error (${res.status}) on ${model}.`;
+            await sleep(450 * (attempt + 1));
+            continue;
+          }
+          if (res.status === 429) {
+            lastError = `Groq rate limit reached on ${model}.`;
+            break;
+          }
+          if (res.status === 404 || text.toLowerCase().includes('model')) {
+            lastError = `Model ${model} unavailable on this Groq account.`;
+            break;
+          }
+          lastError = `Groq API error (${res.status}): ${text || 'request rejected'}`;
+          return {
+            ok: false,
+            content: '',
+            modelUsed: model,
+            latencyMs: Date.now() - started,
+            error: lastError,
+          };
+        }
+
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string | null } }>;
+        };
+        const rawContent = data.choices?.[0]?.message?.content;
+        if (typeof rawContent !== 'string' || !rawContent.trim()) {
+          lastError = `Groq returned an empty response for ${model}.`;
+          break;
+        }
+
+        const cleaned = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+        return {
+          ok: true,
+          content: cleaned || rawContent.trim(),
+          modelUsed: model,
+          latencyMs: Date.now() - started,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? scrubSecrets(err.message) : 'Network error calling Groq API.';
+        lastError = msg;
+        if (attempt < MAX_RETRIES_PER_MODEL) {
+          await sleep(400 * (attempt + 1));
           continue;
         }
-        if (res.status === 404 || text.toLowerCase().includes('model')) {
-          lastError = `Model ${model} unavailable on this Groq account.`;
-          continue;
-        }
-        lastError = `Groq API error (${res.status}): ${text.slice(0, 220)}`;
-        break;
       }
-
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string | null } }>;
-      };
-      const rawContent = data.choices?.[0]?.message?.content;
-      if (typeof rawContent !== 'string' || !rawContent.trim()) {
-        lastError = `Groq returned an empty response for ${model}.`;
-        continue;
-      }
-
-      // Clean any reasoning tags if emitted by Qwen3
-      const cleaned = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-      return {
-        ok: true,
-        content: cleaned || rawContent.trim(),
-        modelUsed: model,
-        latencyMs: Date.now() - started,
-      };
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Network error calling Groq API.';
     }
   }
 

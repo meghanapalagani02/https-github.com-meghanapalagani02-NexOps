@@ -75,7 +75,10 @@ export function DeploymentsView({
   const [infraChanges, setInfraChanges] = useState('')
   const [configChanges, setConfigChanges] = useState('')
   const [summary, setSummary] = useState('')
+  const [branch, setBranch] = useState('')
+  const [commitRef, setCommitRef] = useState('')
   const [creating, setCreating] = useState(false)
+  const [formError, setFormError] = useState<string | null>(null)
 
   // Outcome modal fields
   const [outStatus, setOutStatus] = useState<DeploymentStatus>('failed')
@@ -115,12 +118,15 @@ export function DeploymentsView({
     e.preventDefault()
     if (!service.trim() || !version.trim()) return
     setCreating(true)
+    setFormError(null)
     try {
       await onCreateDeployment({
         service: service.trim(),
         version: version.trim(),
         environment,
         status,
+        branch: branch.trim() || undefined,
+        commitRef: commitRef.trim() || undefined,
         infraChanges: infraChanges.trim() || undefined,
         configChanges: configChanges.trim() || undefined,
         summary: summary.trim() || undefined,
@@ -130,10 +136,14 @@ export function DeploymentsView({
       })
       setService('')
       setVersion('')
+      setBranch('')
+      setCommitRef('')
       setInfraChanges('')
       setConfigChanges('')
       setSummary('')
       setShowCreate(false)
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Failed to save deployment.')
     } finally {
       setCreating(false)
     }
@@ -538,6 +548,26 @@ export function DeploymentsView({
                 className="atlas-input atlas-textarea"
               />
             </label>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <label className="grid gap-1.5 text-xs font-medium text-[#555555]">
+                Branch (optional)
+                <input
+                  value={branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                  placeholder="main"
+                  className="atlas-input"
+                />
+              </label>
+              <label className="grid gap-1.5 text-xs font-medium text-[#555555]">
+                Commit ref (optional)
+                <input
+                  value={commitRef}
+                  onChange={(e) => setCommitRef(e.target.value)}
+                  placeholder="a1b2c3d"
+                  className="atlas-input"
+                />
+              </label>
+            </div>
             <label className="mt-4 grid gap-1.5 text-xs font-medium text-[#555555]">
               Summary
               <input
@@ -547,6 +577,9 @@ export function DeploymentsView({
                 className="atlas-input"
               />
             </label>
+            {formError && (
+              <p className="mt-3 text-xs font-medium text-[#B02A18]">{formError}</p>
+            )}
             <div className="mt-6 flex justify-end gap-2.5">
               <button
                 type="button"

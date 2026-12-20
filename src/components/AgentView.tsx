@@ -3,21 +3,27 @@ import { apiPost } from '../lib/api'
 import type {
   AgentChatMessage,
   DeploymentRecord,
+  ExplanationMode,
   GroqModelId,
   IntegrationStatus,
   MemoryLogRecord,
   MemorySource,
+  ProblemAnalysisResult,
   RecalledMemoryItem,
 } from '../../shared/types.ts'
 
 interface AgentViewProps {
   bankId: string
   preferredModel: GroqModelId
+  explanationMode?: ExplanationMode
   integrations: IntegrationStatus | null
   deployments: DeploymentRecord[]
   memoryLogs: MemoryLogRecord[]
   messages: AgentChatMessage[]
   selectedDeployment: DeploymentRecord | null
+  analysisContext?: ProblemAnalysisResult | null
+  onChangeExplanationMode?: (mode: ExplanationMode) => void
+  onClearAnalysisContext?: () => void
   onSaveMessage: (
     msg: Pick<AgentChatMessage, 'role' | 'content' | 'modelUsed' | 'source'>
   ) => Promise<void>
@@ -27,20 +33,31 @@ interface AgentViewProps {
 export function AgentView({
   bankId,
   preferredModel,
+  explanationMode = 'beginner',
   integrations,
   deployments,
   memoryLogs,
   messages,
   selectedDeployment,
+  analysisContext,
+  onChangeExplanationMode,
+  onClearAnalysisContext,
   onSaveMessage,
   onRetainNote,
 }: AgentViewProps) {
   const [input, setInput] = useState('')
   const [contextId, setContextId] = useState(selectedDeployment?.id || deployments[0]?.id || '')
+  const [localMode, setLocalMode] = useState<ExplanationMode>(explanationMode)
   const [busy, setBusy] = useState(false)
   const [evidence, setEvidence] = useState<RecalledMemoryItem[]>([])
   const [evidenceSource, setEvidenceSource] = useState<MemorySource | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
+
+  const activeMode = onChangeExplanationMode ? explanationMode : localMode
+  const setMode = (next: ExplanationMode) => {
+    setLocalMode(next)
+    onChangeExplanationMode?.(next)
+  }
 
   const attached = deployments.find((d) => d.id === contextId) || selectedDeployment || null
 
@@ -54,8 +71,9 @@ export function AgentView({
     try {
       await onSaveMessage({ role: 'user', content: text })
       const localMemories = memoryLogs.filter((m) => m.operation === 'retain')
+      const history = messages.slice(-6).map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }))
       const res = await apiPost<{
-        reply: string
+        content: string
         modelUsed?: string
         provider?: string
         memorySource: MemorySource
@@ -64,7 +82,18 @@ export function AgentView({
         message: text,
         bankId,
         model: preferredModel,
-        deployment: attached
+        explanationMode: activeMode,
+        history,
+        analysisContext: analysisContext
+          ? {
+              title: analysisContext.title,
+              summary: analysisContext.problemSummary,
+              severity: analysisContext.severity,
+              rootCause: analysisContext.sections.rootCauseSummary,
+              confirmedEvidence: analysisContext.sections.confirmedEvidence.slice(0, 6),
+            }
+          : undefined,
+        deploymentContext: attached
           ? {
               service: attached.service,
               version: attached.version,
@@ -80,7 +109,7 @@ export function AgentView({
       setEvidenceSource(res.memorySource)
       await onSaveMessage({
         role: 'assistant',
-        content: res.reply,
+        content: res.content,
         modelUsed: res.modelUsed,
         source: res.provider || res.memorySource,
       })
@@ -111,38 +140,86 @@ export function AgentView({
         <div className="grid gap-8 lg:grid-cols-12">
           {/* Conversation column */}
           <div className="lg:col-span-8">
-            <div className="mb-4 flex flex-wrap items-center gap-3">
-              <label className="atlas-kicker" htmlFor="agent-deploy-ctx">
-                Context:
-              </label>
-              <select
-                id="agent-deploy-ctx"
-                value={contextId}
-                onChange={(e) => setContextId(e.target.value)}
-                className="atlas-input max-w-xs"
-              >
-                <option value="">No specific deployment</option>
-                {deployments.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.service} {d.version} ({d.environment})
-                  </option>
-                ))}
-              </select>
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="atlas-kicker" htmlFor="agent-deploy-ctx">
+                  Context:
+                </label>
+                <select
+                  id="agent-deploy-ctx"
+                  value={contextId}
+                  onChange={(e) => setContextId(e.target.value)}
+                  className="atlas-input max-w-xs"
+                >
+                  <option value="">No specific deployment</option>
+                  {deployments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.service} {d.version} ({d.environment})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMode('beginner')}
+                  className={`chip ${activeMode === 'beginner' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
+                >
+                  Beginner
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('advanced')}
+                  className={`chip ${activeMode === 'advanced' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
+                >
+                  Advanced
+                </button>
+              </div>
             </div>
+
+            {analysisContext && (
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-l-2 border-[#C8321E] bg-white px-4 py-2 text-xs">
+                <span>
+                  <strong className="uppercase text-[#B02A18]">Report attached:</strong>{' '}
+                  {analysisContext.title}
+                </span>
+                {onClearAnalysisContext && (
+                  <button
+                    type="button"
+                    onClick={onClearAnalysisContext}
+                    className="font-[var(--mono)] text-[10px] uppercase underline text-[#555555]"
+                  >
+                    Detach
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="atlas-frame flex min-h-[380px] flex-col">
               <div className="flex-1 space-y-5 overflow-y-auto p-6 max-h-[460px]">
                 {messages.length === 0 ? (
                   <div className="space-y-4">
                     <p className="text-sm leading-relaxed text-[#555555]">
-                      Ask NEXOPS to inspect a deployment, correlate failure logs against Hindsight memory, and recommend concrete preventive guardrails.
+                      {activeMode === 'beginner'
+                        ? 'Ask a DevOps or coding concept question in plain English, or describe an error you want explained step by step.'
+                        : 'Ask NEXOPS to inspect a deployment, correlate failure logs against Hindsight memory, and recommend concrete preventive guardrails.'}
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      {[
-                        'Is payments-api v2.14.0 safe to deploy based on past incidents?',
-                        'Which database configuration changes caused prior rollbacks?',
-                        'Suggest preventive checks before promoting to production.',
-                      ].map((q) => (
+                      {(activeMode === 'beginner'
+                        ? [
+                            'What is DevOps?',
+                            'What is CI/CD?',
+                            'What is an API?',
+                            'What are environment variables?',
+                            'What is a build error?',
+                            'What is persistent AI memory?',
+                          ]
+                        : [
+                            'Is payments-api v2.14.0 safe to deploy based on past incidents?',
+                            'Which database configuration changes caused prior rollbacks?',
+                            'Suggest preventive checks before promoting to production.',
+                          ]
+                      ).map((q) => (
                         <button
                           key={q}
                           type="button"

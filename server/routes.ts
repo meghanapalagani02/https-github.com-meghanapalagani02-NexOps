@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Response } from 'express';
 import { z } from 'zod';
 import { getFirebaseServerConfig, requireAuth } from './auth.ts';
 import type { AuthenticatedRequest } from './auth.ts';
@@ -9,12 +9,13 @@ import {
   listHindsightMemories,
   recallFromHindsight,
   reflectWithHindsight,
-  resolveBankId,
+  resolveUserBankId,
   retainToHindsight,
 } from './hindsight.ts';
 import {
   callGroqChat,
   getGroqEnvConfig,
+  parseJsonWithSchema,
   resolveGroqModel,
   SUPPORTED_GROQ_MODELS,
   testGroqConnection,
@@ -24,9 +25,13 @@ import {
   evaluateDeterministicRisk,
   localRecallFromMemories,
 } from './riskEngine.ts';
-import { fetchPublicSource } from './problemFetcher.ts';
+import { fetchPublicSource, parseGitHubUrl } from './problemFetcher.ts';
+import { analyzeGitHubRepo } from './githubAnalyzer.ts';
 import { analyzeProblemWithGroq } from './problemAnalyzer.ts';
+import { formatLearningTopic, matchLearningTopic } from './learningTopics.ts';
+import { createSimpleRateLimiter, logEvent, scrubSecrets } from './security.ts';
 import type {
+  GitHubRepoReport,
   IntegrationStatus,
   ProblemSourceMeta,
   RecalledMemoryItem,
@@ -35,6 +40,18 @@ import type {
 } from '../shared/types.ts';
 
 export const apiRouter = Router();
+const aiRateLimiter = createSimpleRateLimiter(30, 60_000);
+
+function rateLimitAi(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const key = req.user?.uid || req.ip || 'anon';
+  const check = aiRateLimiter(key);
+  if (!check.allowed) {
+    res.setHeader('Retry-After', String(check.retryAfterSec));
+    res.status(429).json({ error: `Rate limit exceeded. Retry in ${check.retryAfterSec}s.` });
+    return;
+  }
+  next();
+}
 
 // Minimal public liveness endpoint (exposes no secrets or config)
 apiRouter.get('/health', (_req, res) => {
@@ -100,18 +117,65 @@ const riskAssessSchema = z.object({
   configChanges: z.string().max(2000).optional(),
   errorLog: z.string().max(4000).optional(),
   localMemories: z.array(localMemoryItemSchema).max(60).optional(),
+  pastDeployments: z
+    .array(
+      z.object({
+        service: z.string().max(100),
+        environment: z.string().max(40),
+        status: z.string().max(40),
+        riskScore: z.number().min(0).max(100).optional(),
+      })
+    )
+    .max(60)
+    .optional(),
+  recentIncidents: z
+    .array(
+      z.object({
+        service: z.string().max(100),
+        environment: z.string().max(40),
+        severity: z.string().max(40),
+        status: z.string().max(40).optional(),
+      })
+    )
+    .max(60)
+    .optional(),
+});
+
+const groqRiskResponseSchema = z.object({
+  headline: z.string().optional(),
+  reasoningSummary: z.string().optional(),
+  mitigations: z
+    .array(
+      z.object({
+        action: z.string(),
+        priority: z.enum(['critical', 'recommended', 'optional']).optional(),
+        whyItMatters: z.string(),
+      })
+    )
+    .optional(),
 });
 
 const agentChatSchema = z.object({
   bankId: z.string().max(64).optional(),
   model: z.string().max(80).optional(),
+  explanationMode: z.enum(['beginner', 'advanced']).optional(),
   message: z.string().min(1).max(4000),
+  analysisContext: z
+    .object({
+      title: z.string().max(160),
+      summary: z.string().max(1000).optional(),
+      severity: z.string().max(40).optional(),
+      rootCause: z.string().max(1000).optional(),
+      confirmedEvidence: z.array(z.string().max(300)).max(6).optional(),
+    })
+    .optional(),
   deploymentContext: z
     .object({
       service: z.string().max(100).optional(),
       version: z.string().max(64).optional(),
       environment: z.string().max(40).optional(),
       infraChanges: z.string().max(1500).optional(),
+      configChanges: z.string().max(1500).optional(),
       failureLog: z.string().max(3000).optional(),
     })
     .optional(),
@@ -127,6 +191,10 @@ const agentChatSchema = z.object({
   localMemories: z.array(localMemoryItemSchema).max(60).optional(),
 });
 
+const githubAnalyzeSchema = z.object({
+  githubUrl: z.string().min(1).max(2048),
+});
+
 const problemAnalyzeSchema = z.object({
   url: z.string().max(2048).optional(),
   githubUrl: z.string().max(2048).optional(),
@@ -134,12 +202,21 @@ const problemAnalyzeSchema = z.object({
   errorLog: z.string().max(20000).optional(),
   bankId: z.string().max(64).optional(),
   model: z.string().max(80).optional(),
+  explanationMode: z.enum(['beginner', 'advanced']).optional(),
+  projectContext: z
+    .object({
+      name: z.string().max(120),
+      repositoryUrl: z.string().max(500).optional(),
+      description: z.string().max(500).optional(),
+    })
+    .optional(),
   localMemories: z.array(localMemoryItemSchema).max(60).optional(),
 });
 
 apiRouter.get('/integrations/status', async (req: AuthenticatedRequest, res) => {
   const bankIdParam = typeof req.query.bankId === 'string' ? req.query.bankId : undefined;
-  const hindsightHealth = await checkHindsightHealth(bankIdParam);
+  const scopedBankId = resolveUserBankId(req.user!.uid, bankIdParam);
+  const hindsightHealth = await checkHindsightHealth(scopedBankId);
   const groqCfg = getGroqEnvConfig();
   const firebaseCfg = getFirebaseServerConfig();
 
@@ -165,14 +242,23 @@ apiRouter.get('/integrations/status', async (req: AuthenticatedRequest, res) => 
       firestoreDatabaseId: firebaseCfg.firestoreDatabaseId,
       configured: Boolean(firebaseCfg.projectId),
     },
+    envChecklist: {
+      HINDSIGHT_API_KEY: Boolean((process.env.HINDSIGHT_API_KEY || '').trim()),
+      HINDSIGHT_API_URL: Boolean((process.env.HINDSIGHT_API_URL || '').trim()),
+      HINDSIGHT_BANK_ID: Boolean((process.env.HINDSIGHT_BANK_ID || '').trim()),
+      GROQ_API_KEY: Boolean((process.env.GROQ_API_KEY || '').trim()),
+      GROQ_MODEL: Boolean((process.env.GROQ_MODEL || '').trim()),
+      FIREBASE_PROJECT_ID: Boolean(firebaseCfg.projectId),
+      FIREBASE_DATABASE_ID: Boolean(firebaseCfg.firestoreDatabaseId),
+    },
   };
 
   res.json(status);
 });
 
-apiRouter.post('/integrations/hindsight/test', async (req, res) => {
+apiRouter.post('/integrations/hindsight/test', async (req: AuthenticatedRequest, res) => {
   const bankId = typeof req.body?.bankId === 'string' ? req.body.bankId : undefined;
-  const health = await checkHindsightHealth(bankId);
+  const health = await checkHindsightHealth(resolveUserBankId(req.user!.uid, bankId));
   res.json(health);
 });
 
@@ -182,21 +268,46 @@ apiRouter.post('/integrations/groq/test', async (req, res) => {
   res.json(result);
 });
 
-apiRouter.post('/hindsight/ensure-bank', async (req, res) => {
+apiRouter.post('/github/analyze', rateLimitAi, async (req: AuthenticatedRequest, res) => {
+  const parsed = githubAnalyzeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid GitHub URL payload.', details: parsed.error.flatten() });
+    return;
+  }
+  const result = await analyzeGitHubRepo(parsed.data.githubUrl);
+  logEvent('info', 'github_analyze', {
+    uid: req.user?.uid,
+    ok: result.ok,
+    fetchStatus: result.fetchStatus,
+  });
+  if (!result.ok) {
+    res.status(result.fetchStatus === 'invalid_url' ? 400 : 422).json({
+      error: result.error || 'Could not inspect repository.',
+      fetchStatus: result.fetchStatus,
+    });
+    return;
+  }
+  res.json({ report: result.report, fetchStatus: result.fetchStatus });
+});
+
+apiRouter.post('/hindsight/ensure-bank', async (req: AuthenticatedRequest, res) => {
   const bankId = typeof req.body?.bankId === 'string' ? req.body.bankId : undefined;
-  const result = await ensureNexopsBank(bankId);
+  const result = await ensureNexopsBank(resolveUserBankId(req.user!.uid, bankId));
   res.json(result);
 });
 
-apiRouter.get('/hindsight/memories', async (req, res) => {
+apiRouter.get('/hindsight/memories', async (req: AuthenticatedRequest, res) => {
   const bankId = typeof req.query.bankId === 'string' ? req.query.bankId : undefined;
   const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 200) : undefined;
   const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 30;
-  const result = await listHindsightMemories(bankId, { q, limit: Number.isFinite(limitRaw) ? limitRaw : 30 });
+  const result = await listHindsightMemories(resolveUserBankId(req.user!.uid, bankId), {
+    q,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 30,
+  });
   res.json(result);
 });
 
-apiRouter.post('/hindsight/retain', async (req, res) => {
+apiRouter.post('/hindsight/retain', async (req: AuthenticatedRequest, res) => {
   const parsed = retainSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid retain payload.', details: parsed.error.flatten() });
@@ -204,7 +315,8 @@ apiRouter.post('/hindsight/retain', async (req, res) => {
   }
 
   const data = parsed.data;
-  const result = await retainToHindsight(data.bankId, {
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const result = await retainToHindsight(scopedBankId, {
     service: data.service,
     version: data.version,
     environment: data.environment,
@@ -221,10 +333,17 @@ apiRouter.post('/hindsight/retain', async (req, res) => {
     documentId: data.documentId,
   });
 
+  logEvent('info', 'hindsight_retain', {
+    uid: req.user?.uid,
+    connected: result.connected,
+    source: result.source,
+    ok: result.ok,
+  });
+
   res.json(result);
 });
 
-apiRouter.post('/hindsight/recall', async (req, res) => {
+apiRouter.post('/hindsight/recall', async (req: AuthenticatedRequest, res) => {
   const parsed = recallSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid recall payload.', details: parsed.error.flatten() });
@@ -232,7 +351,8 @@ apiRouter.post('/hindsight/recall', async (req, res) => {
   }
 
   const data = parsed.data;
-  const live = await recallFromHindsight(data.bankId, data.query, { tags: data.tags });
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const live = await recallFromHindsight(scopedBankId, data.query, { tags: data.tags });
 
   if (live.connected) {
     res.json({
@@ -257,17 +377,17 @@ apiRouter.post('/hindsight/recall', async (req, res) => {
   res.json({
     source: 'local-demo',
     connected: false,
-    bankId: resolveBankId(data.bankId),
+    bankId: scopedBankId,
     latencyMs: live.latencyMs,
     items: localItems,
     liveError: live.liveError,
     notice: getHindsightEnvConfig().configured
-      ? `Hindsight unreachable (${live.liveError || 'error'}). Showing local demo recall.`
-      : 'HINDSIGHT_API_KEY not configured. Showing local demo recall from workspace memories.',
+      ? `Hindsight unreachable (${live.liveError || 'error'}). Showing local workspace recall.`
+      : 'HINDSIGHT_API_KEY not configured. Showing local recall from Firestore workspace memories.',
   });
 });
 
-apiRouter.post('/hindsight/reflect', async (req, res) => {
+apiRouter.post('/hindsight/reflect', async (req: AuthenticatedRequest, res) => {
   const parsed = reflectSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid reflect payload.', details: parsed.error.flatten() });
@@ -275,7 +395,8 @@ apiRouter.post('/hindsight/reflect', async (req, res) => {
   }
 
   const data = parsed.data;
-  const live = await reflectWithHindsight(data.bankId, data.query, data.context);
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const live = await reflectWithHindsight(scopedBankId, data.query, data.context);
 
   if (live.connected && live.text) {
     res.json({
@@ -304,15 +425,18 @@ apiRouter.post('/hindsight/reflect', async (req, res) => {
   res.json({
     source: 'local-demo',
     connected: false,
-    bankId: resolveBankId(data.bankId),
+    bankId: scopedBankId,
     text: fallbackText,
     basedOnCount: (data.localMemories || []).filter((m) => (m.operation || 'retain') === 'retain').length,
     latencyMs: live.latencyMs,
     liveError: live.liveError,
+    notice: getHindsightEnvConfig().configured
+      ? `Hindsight unreachable (${live.liveError || 'error'}). Showing local synthesis.`
+      : 'HINDSIGHT_API_KEY not configured. Showing local synthesis from Firestore workspace memories.',
   });
 });
 
-apiRouter.post('/risk/assess', async (req, res) => {
+apiRouter.post('/risk/assess', rateLimitAi, async (req: AuthenticatedRequest, res) => {
   const parsed = riskAssessSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid risk assessment payload.', details: parsed.error.flatten() });
@@ -329,17 +453,13 @@ apiRouter.post('/risk/assess', async (req, res) => {
     .filter(Boolean)
     .join(' ');
 
-  const liveRecall = await recallFromHindsight(data.bankId, recallQuery);
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const liveRecall = await recallFromHindsight(scopedBankId, recallQuery);
   let recalledItems: RecalledMemoryItem[] = liveRecall.items;
   let memorySource = liveRecall.source;
 
   if (!liveRecall.connected) {
-    recalledItems = localRecallFromMemories(
-      recallQuery,
-      data.service,
-      data.localMemories || [],
-      6
-    );
+    recalledItems = localRecallFromMemories(recallQuery, data.service, data.localMemories || [], 6);
     memorySource = 'local-demo';
   }
 
@@ -352,9 +472,10 @@ apiRouter.post('/risk/assess', async (req, res) => {
     errorLog: data.errorLog,
     recalledMemories: recalledItems,
     memorySource,
+    pastDeployments: data.pastDeployments,
+    recentIncidents: data.recentIncidents,
   });
 
-  // Attempt Groq reasoning layered on top of recalled evidence
   const modelRequested = resolveGroqModel(data.model);
   let aiProvider: 'groq' | 'deterministic-fallback' = 'deterministic-fallback';
   let modelUsed: string | undefined;
@@ -381,7 +502,7 @@ apiRouter.post('/risk/assess', async (req, res) => {
       },
       {
         role: 'user',
-        content: `Assess upcoming deployment:
+        content: scrubSecrets(`Assess upcoming deployment:
 Service: ${data.service} ${data.version}
 Environment: ${data.environment}
 Infra changes: ${data.infraChanges || 'None specified'}
@@ -389,52 +510,29 @@ Config changes: ${data.configChanges || 'None specified'}
 Error log snippet: ${data.errorLog || 'None'}
 Deterministic evidence score: ${det.evidenceScore}/100 (${det.riskLevel})
 Without-memory score: ${det.withoutMemoryScore}/100 (${det.withoutMemoryLevel})
+Limited evidence: ${det.limitedAssessment ? 'yes' : 'no'}
 
 Recalled historical incidents:
-${memoryDigest}`,
+${memoryDigest}`),
       },
     ],
     { model: modelRequested, jsonMode: true, temperature: 0.2, maxTokens: 700 }
   );
 
   if (groqRes.ok) {
-    try {
-      const json = JSON.parse(groqRes.content) as {
-        headline?: unknown;
-        reasoningSummary?: unknown;
-        mitigations?: unknown;
-      };
-      if (typeof json.headline === 'string' && json.headline.trim()) {
-        headline = json.headline.trim().slice(0, 220);
-      }
-      if (typeof json.reasoningSummary === 'string' && json.reasoningSummary.trim()) {
-        reasoningSummary = json.reasoningSummary.trim().slice(0, 1200);
-      }
-      if (Array.isArray(json.mitigations) && json.mitigations.length > 0) {
-        const cleanMits: RecommendedMitigation[] = [];
-        for (const item of json.mitigations.slice(0, 5)) {
-          if (
-            item &&
-            typeof item === 'object' &&
-            typeof (item as { action?: unknown }).action === 'string' &&
-            typeof (item as { whyItMatters?: unknown }).whyItMatters === 'string'
-          ) {
-            const p = (item as { priority?: unknown }).priority;
-            cleanMits.push({
-              action: (item as { action: string }).action.slice(0, 320),
-              priority: p === 'critical' || p === 'optional' ? p : 'recommended',
-              whyItMatters: (item as { whyItMatters: string }).whyItMatters.slice(0, 320),
-            });
-          }
-        }
-        if (cleanMits.length > 0) {
-          mitigations = cleanMits;
-        }
+    const json = parseJsonWithSchema(groqRes.content, groqRiskResponseSchema);
+    if (json) {
+      if (json.headline?.trim()) headline = json.headline.trim().slice(0, 220);
+      if (json.reasoningSummary?.trim()) reasoningSummary = json.reasoningSummary.trim().slice(0, 1200);
+      if (json.mitigations?.length) {
+        mitigations = json.mitigations.slice(0, 6).map((item) => ({
+          action: item.action.slice(0, 320),
+          priority: item.priority || 'recommended',
+          whyItMatters: item.whyItMatters.slice(0, 320),
+        }));
       }
       aiProvider = 'groq';
       modelUsed = groqRes.modelUsed;
-    } catch {
-      // Keep deterministic reasoning if JSON parse fails
     }
   }
 
@@ -442,7 +540,7 @@ ${memoryDigest}`,
     evidenceScore: det.evidenceScore,
     riskLevel: det.riskLevel,
     scoreDisclaimer:
-      'Evidence-based heuristic risk score (0–100) derived from change signals and recalled incident similarity — not a statistically calibrated failure probability.',
+      'Evidence-based heuristic risk score (0–100) derived from change signals, deployment/incident history, and recalled memory — not a statistically calibrated failure probability.',
     headline,
     reasoningSummary,
     aiProvider,
@@ -452,6 +550,9 @@ ${memoryDigest}`,
     contributingFactors: det.contributingFactors,
     supportingMemories: recalledItems,
     mitigations,
+    calculationBreakdown: det.calculationBreakdown,
+    limitedAssessment: det.limitedAssessment,
+    deploymentReadiness: det.deploymentReadiness,
     withoutMemoryComparison: {
       evidenceScore: det.withoutMemoryScore,
       riskLevel: det.withoutMemoryLevel,
@@ -461,10 +562,18 @@ ${memoryDigest}`,
     generatedAtIso: new Date().toISOString(),
   };
 
+  logEvent('info', 'risk_assess', {
+    uid: req.user?.uid,
+    score: assessment.evidenceScore,
+    level: assessment.riskLevel,
+    aiProvider,
+    memorySource,
+  });
+
   res.json(assessment);
 });
 
-apiRouter.post('/agent/chat', async (req, res) => {
+apiRouter.post('/agent/chat', rateLimitAi, async (req: AuthenticatedRequest, res) => {
   const parsed = agentChatSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid chat payload.', details: parsed.error.flatten() });
@@ -476,12 +585,14 @@ apiRouter.post('/agent/chat', async (req, res) => {
     data.message,
     data.deploymentContext?.service || '',
     data.deploymentContext?.infraChanges || '',
+    data.deploymentContext?.configChanges || '',
     data.deploymentContext?.failureLog?.slice(0, 260) || '',
   ]
     .filter(Boolean)
     .join(' ');
 
-  const liveRecall = await recallFromHindsight(data.bankId, searchQuery);
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const liveRecall = await recallFromHindsight(scopedBankId, searchQuery);
   let recalledItems: RecalledMemoryItem[] = liveRecall.items;
   let memorySource = liveRecall.source;
 
@@ -506,15 +617,37 @@ apiRouter.post('/agent/chat', async (req, res) => {
       : 'No matching incidents were recalled from memory for this query.';
 
   const deploymentBlock = data.deploymentContext?.service
-    ? `Active Deployment Context: ${data.deploymentContext.service} ${data.deploymentContext.version || ''} (${data.deploymentContext.environment || 'production'})\nInfra Changes: ${data.deploymentContext.infraChanges || 'None'}\nFailure Log: ${data.deploymentContext.failureLog || 'None'}`
+    ? scrubSecrets(
+        `Active Deployment Context: ${data.deploymentContext.service} ${data.deploymentContext.version || ''} (${data.deploymentContext.environment || 'production'})\nInfra Changes: ${data.deploymentContext.infraChanges || 'None'}\nConfig Changes: ${data.deploymentContext.configChanges || 'None'}\nFailure Log: ${data.deploymentContext.failureLog || 'None'}`
+      )
     : 'No specific deployment record attached.';
 
-  const systemPrompt = `You are NEXOPS, an intelligent DevOps Pipeline Agent.
-Your core job is to remember past deployment failures, retrieve historical evidence, explain root causes, predict risks before production, and recommend concrete preventive actions with why each action matters.
+  const analysisBlock = data.analysisContext
+    ? scrubSecrets(
+        `Active Analysis Report Context:\nTitle: ${data.analysisContext.title}\nSeverity: ${data.analysisContext.severity || 'unknown'}\nSummary: ${data.analysisContext.summary || ''}\nRoot Cause Summary: ${data.analysisContext.rootCause || ''}\nEvidence: ${(data.analysisContext.confirmedEvidence || []).join(' | ')}`
+      )
+    : '';
+
+  const isBeginner = (data.explanationMode || 'beginner') === 'beginner';
+  const systemPrompt = isBeginner
+    ? `You are NEXOPS, an intelligent DevOps Pipeline Agent & Student Learning Assistant.
+Mode: BEGINNER-FRIENDLY.
+For every explanation:
+1. Start with a simple plain-English definition.
+2. Explain why the concept or issue matters.
+3. Give one short practical example.
+4. Show clear step-by-step guidance.
+5. Add a brief technical note for learners who want to dig deeper.
 Strict grounding rules:
-- Distinguish clearly between evidence recalled from past incidents and general engineering advice.
+- Distinguish clearly between confirmed evidence from recalled incidents/attached reports and general learning advice.
+- Never invent past incident IDs, fake metrics, or guaranteed probabilities.`
+    : `You are NEXOPS, an intelligent DevOps Pipeline Agent.
+Mode: ADVANCED TECHNICAL.
+Provide concise, architecture-level SRE reasoning grounded in recalled historical incidents, active deployment context, and any attached analysis report.
+Strict grounding rules:
+- Distinguish clearly between confirmed evidence and hypotheses.
 - Never invent past incident IDs, fake metrics, or guaranteed probabilities.
-- Keep responses concise, structured, and directly actionable for an SRE / release engineer.`;
+- Keep responses structured and directly actionable.`;
 
   const messages = [
     { role: 'system' as const, content: systemPrompt },
@@ -524,7 +657,15 @@ Strict grounding rules:
     })),
     {
       role: 'user' as const,
-      content: `${data.message}\n\n---\n${deploymentBlock}\n\nRecalled Historical Incidents (${memorySource === 'local-demo' ? 'Local Demo Memory' : 'Hindsight'}):\n${memoryContextBlock}`,
+      content: [
+        data.message,
+        '---',
+        deploymentBlock,
+        analysisBlock,
+        `Recalled Historical Incidents (${memorySource === 'local-demo' ? 'Local Workspace Memory' : 'Hindsight'}):\n${memoryContextBlock}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
     },
   ];
 
@@ -546,12 +687,12 @@ Strict grounding rules:
     return;
   }
 
-  // Transparent deterministic fallback when Groq key is missing or unreachable
   const det = evaluateDeterministicRisk({
     service: data.deploymentContext?.service || 'target-service',
     version: data.deploymentContext?.version || 'upcoming',
     environment: data.deploymentContext?.environment || 'production',
     infraChanges: `${data.message} ${data.deploymentContext?.infraChanges || ''}`,
+    configChanges: data.deploymentContext?.configChanges,
     errorLog: data.deploymentContext?.failureLog,
     recalledMemories: recalledItems,
     memorySource,
@@ -571,12 +712,46 @@ Strict grounding rules:
     .map((m) => `- **${m.action}** — ${m.whyItMatters}`)
     .join('\n');
 
-  const fallbackContent = [
-    `*(Deterministic fallback active — ${groqRes.error || 'GROQ_API_KEY not configured'}. Add GROQ_API_KEY in server secrets for full conversational LLM reasoning.)*`,
-    `### Evidence-Based Assessment\n${det.headline}\n\n${det.reasoningSummary}`,
-    `### Recalled Memory Evidence (${memorySource === 'local-demo' ? 'Local Demo' : 'Hindsight'})\n${evidenceLines}`,
-    `### Preventive Actions\n${mitigationLines}`,
-  ].join('\n\n');
+  const reportLine = data.analysisContext
+    ? `**Attached Report:** ${data.analysisContext.title} (${data.analysisContext.severity || 'unknown'} severity)${data.analysisContext.rootCause ? ` — ${data.analysisContext.rootCause}` : ''}`
+    : '';
+
+  // When Groq is unavailable, return an accurate structured concept lesson if the user asked a learning topic
+  const learningTopic = matchLearningTopic(data.message);
+  if (learningTopic) {
+    res.json({
+      content: formatLearningTopic(learningTopic, isBeginner ? 'beginner' : 'advanced'),
+      provider: 'student-reference',
+      modelUsed: undefined,
+      memorySource,
+      memoryEvidence: recalledItems,
+      mitigations: [],
+      fallbackReason: groqRes.error,
+      createdAtIso: new Date().toISOString(),
+    });
+    return;
+  }
+
+  const fallbackContent = isBeginner
+    ? [
+        `*(Beginner Learning Mode · Deterministic fallback — ${groqRes.error || 'GROQ_API_KEY not configured'}. Add GROQ_API_KEY for full live LLM tutoring.)*`,
+        reportLine,
+        `### Simple Explanation\n${det.headline}\n\n${det.reasoningSummary}`,
+        `### Why It Matters & What To Check First\n${mitigationLines}`,
+        `### Matching Past Incidents (${memorySource === 'local-demo' ? 'Local Workspace' : 'Hindsight'})\n${evidenceLines}`,
+        `### Technical Note\nEvidence score: ${det.evidenceScore}/100 (${det.riskLevel}) · Without-memory baseline: ${det.withoutMemoryScore}/100.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : [
+        `*(Deterministic fallback active — ${groqRes.error || 'GROQ_API_KEY not configured'}. Add GROQ_API_KEY in server secrets for full conversational LLM reasoning.)*`,
+        reportLine,
+        `### Evidence-Based Assessment\n${det.headline}\n\n${det.reasoningSummary}`,
+        `### Recalled Memory Evidence (${memorySource === 'local-demo' ? 'Local Workspace' : 'Hindsight'})\n${evidenceLines}`,
+        `### Preventive Actions\n${mitigationLines}`,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
   res.json({
     content: fallbackContent,
@@ -590,7 +765,7 @@ Strict grounding rules:
   });
 });
 
-apiRouter.post('/problem/analyze', async (req, res) => {
+apiRouter.post('/problem/analyze', rateLimitAi, async (req: AuthenticatedRequest, res) => {
   const parsed = problemAnalyzeSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid problem analysis request.', details: parsed.error.flatten() });
@@ -620,6 +795,7 @@ apiRouter.post('/problem/analyze', async (req, res) => {
   const preferGitHub = Boolean(rawGithubUrl);
 
   let fetchedText = '';
+  let githubReport: GitHubRepoReport | undefined;
   let sourceMeta: ProblemSourceMeta = {
     inputTypes,
     sourceKind: errorLog && !pastedText ? 'error_log' : 'pasted_text',
@@ -629,43 +805,85 @@ apiRouter.post('/problem/analyze', async (req, res) => {
   };
 
   if (fetchTarget) {
-    const fetched = await fetchPublicSource(fetchTarget, preferGitHub);
-    if (!fetched.ok) {
-      // Never pretend inaccessible content was analyzed
-      if (!pastedText && !errorLog) {
-        res.status(422).json({
-          error:
-            fetched.message ||
-            'Could not read content from that link. Please copy and paste the text directly instead.',
-          fetchStatus: fetched.fetchStatus,
-          sourceUrl: fetched.sourceUrl,
-          needsManualPaste: true,
-        });
-        return;
+    const ghParsed = parseGitHubUrl(fetchTarget);
+    if (ghParsed && ghParsed.type === 'repo') {
+      const ghScan = await analyzeGitHubRepo(fetchTarget);
+      if (ghScan.ok && ghScan.report) {
+        githubReport = ghScan.report;
+        fetchedText = ghScan.digest || '';
+        sourceMeta = {
+          inputTypes,
+          sourceUrl: ghScan.report.htmlUrl,
+          sourceTitle: ghScan.report.fullName,
+          sourceKind: 'github_repo',
+          fetchStatus: 'ok',
+          extractedCharCount: fetchedText.length,
+          technicalDetails: [
+            ...ghScan.report.detectedFrameworks,
+            ...ghScan.report.languages.slice(0, 3),
+          ].slice(0, 8),
+          truncated: ghScan.report.treeTruncated,
+        };
+      } else {
+        if (!pastedText && !errorLog) {
+          res.status(422).json({
+            error:
+              ghScan.error ||
+              'Could not read content from that GitHub repository. Please copy and paste its README or error text instead.',
+            fetchStatus: ghScan.fetchStatus,
+            sourceUrl: fetchTarget,
+            needsManualPaste: true,
+          });
+          return;
+        }
+        sourceMeta = {
+          inputTypes,
+          sourceUrl: fetchTarget,
+          sourceKind: 'github_repo',
+          fetchStatus: ghScan.fetchStatus,
+          fetchMessage: ghScan.error,
+          extractedCharCount: 0,
+          technicalDetails: [],
+        };
       }
-
-      sourceMeta = {
-        inputTypes,
-        sourceUrl: fetched.sourceUrl || fetchTarget,
-        sourceTitle: fetched.sourceTitle,
-        sourceKind: fetched.sourceKind,
-        fetchStatus: fetched.fetchStatus,
-        fetchMessage: fetched.message,
-        extractedCharCount: 0,
-        technicalDetails: [],
-      };
     } else {
-      fetchedText = fetched.extractedText;
-      sourceMeta = {
-        inputTypes,
-        sourceUrl: fetched.sourceUrl,
-        sourceTitle: fetched.sourceTitle,
-        sourceKind: fetched.sourceKind,
-        fetchStatus: 'ok',
-        extractedCharCount: fetched.extractedText.length,
-        technicalDetails: fetched.technicalDetails,
-        truncated: fetched.truncated,
-      };
+      const fetched = await fetchPublicSource(fetchTarget, preferGitHub);
+      if (!fetched.ok) {
+        if (!pastedText && !errorLog) {
+          res.status(422).json({
+            error:
+              fetched.message ||
+              'Could not read content from that link. Please copy and paste the text directly instead.',
+            fetchStatus: fetched.fetchStatus,
+            sourceUrl: fetched.sourceUrl,
+            needsManualPaste: true,
+          });
+          return;
+        }
+
+        sourceMeta = {
+          inputTypes,
+          sourceUrl: fetched.sourceUrl || fetchTarget,
+          sourceTitle: fetched.sourceTitle,
+          sourceKind: fetched.sourceKind,
+          fetchStatus: fetched.fetchStatus,
+          fetchMessage: fetched.message,
+          extractedCharCount: 0,
+          technicalDetails: [],
+        };
+      } else {
+        fetchedText = fetched.extractedText;
+        sourceMeta = {
+          inputTypes,
+          sourceUrl: fetched.sourceUrl,
+          sourceTitle: fetched.sourceTitle,
+          sourceKind: fetched.sourceKind,
+          fetchStatus: 'ok',
+          extractedCharCount: fetched.extractedText.length,
+          technicalDetails: fetched.technicalDetails,
+          truncated: fetched.truncated,
+        };
+      }
     }
   }
 
@@ -680,9 +898,9 @@ apiRouter.post('/problem/analyze', async (req, res) => {
     sourceMeta.extractedCharCount = combinedText.length;
   }
 
-  // Recall relevant historical incidents BEFORE generating recommendations
   const recallQuery = [
     sourceMeta.sourceTitle || '',
+    data.projectContext?.name || '',
     pastedText.slice(0, 400),
     errorLog.slice(0, 400),
     fetchedText.slice(0, 400),
@@ -691,17 +909,13 @@ apiRouter.post('/problem/analyze', async (req, res) => {
     .join(' ')
     .slice(0, 900);
 
-  const liveRecall = await recallFromHindsight(data.bankId, recallQuery);
+  const scopedBankId = resolveUserBankId(req.user!.uid, data.bankId);
+  const liveRecall = await recallFromHindsight(scopedBankId, recallQuery);
   let recalledItems: RecalledMemoryItem[] = liveRecall.items;
   let memorySource = liveRecall.source;
 
   if (!liveRecall.connected) {
-    recalledItems = localRecallFromMemories(
-      recallQuery,
-      undefined,
-      data.localMemories || [],
-      5
-    );
+    recalledItems = localRecallFromMemories(recallQuery, data.projectContext?.name, data.localMemories || [], 5);
     memorySource = 'local-demo';
   }
 
@@ -710,11 +924,20 @@ apiRouter.post('/problem/analyze', async (req, res) => {
     pastedText,
     errorLog,
     sourceMeta,
+    githubReport,
+    projectContext: data.projectContext,
     recalledMemories: recalledItems,
     memorySource,
     model: data.model,
+    explanationMode: data.explanationMode || 'beginner',
+  });
+
+  logEvent('info', 'problem_analyze', {
+    uid: req.user?.uid,
+    aiProvider: analysis.aiProvider,
+    memorySource: analysis.memorySource,
+    hasGithubReport: Boolean(githubReport),
   });
 
   res.json(analysis);
 });
-

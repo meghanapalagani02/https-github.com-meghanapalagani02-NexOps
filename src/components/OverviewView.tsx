@@ -27,6 +27,11 @@ interface OverviewViewProps {
   onSeedDemo: () => Promise<void>
   seeding: boolean
   hasSynthetic: boolean
+  projectsCount?: number
+  savedAnalysesCount?: number
+  activityCount?: number
+  showOnboarding?: boolean
+  onDismissOnboarding?: () => void
 }
 
 export function OverviewView({
@@ -38,6 +43,11 @@ export function OverviewView({
   onSeedDemo,
   seeding,
   hasSynthetic,
+  projectsCount = 0,
+  savedAnalysesCount = 0,
+  activityCount = 0,
+  showOnboarding = false,
+  onDismissOnboarding,
 }: OverviewViewProps) {
   const stmtRef = useRef<HTMLParagraphElement>(null)
   const [countOn, setCountOn] = useState(false)
@@ -57,10 +67,12 @@ export function OverviewView({
     const retainedCount =
       memoryLogs.filter((m) => m.operation === 'retain').length ||
       deployments.filter((d) => d.retainedInHindsight).length
+    const openIncidents = incidents.filter((i) => i.status !== 'resolved').length
+    const resolvedIncidents = incidents.filter((i) => i.status === 'resolved').length
     const completed = succeeded + failed
     const health = completed > 0 ? Math.round((succeeded / completed) * 100) : total > 0 ? 100 : 0
-    return { total, succeeded, failed, highRiskUpcoming, retainedCount, health }
-  }, [deployments, memoryLogs])
+    return { total, succeeded, failed, highRiskUpcoming, retainedCount, health, openIncidents, resolvedIncidents }
+  }, [deployments, incidents, memoryLogs])
 
   const trendData = useMemo(() => {
     const groups = new Map<string, { label: string; succeeded: number; failed: number; planned: number }>()
@@ -219,11 +231,61 @@ export function OverviewView({
       {/* Crisp White Hairline Analytics Band */}
       <div className="overview-paper">
         <div className="wrap">
+          {showOnboarding && (
+            <div className="mb-8 atlas-frame p-6">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[rgba(17,17,17,0.14)] pb-4">
+                <div>
+                  <span className="atlas-kicker atlas-kicker--red">Quick Start Guide</span>
+                  <h3 className="mt-1.5 font-[var(--display)] text-xl font-extrabold uppercase tracking-tight text-[#111111]">
+                    Welcome to NEXOPS — Analyze. Remember. Prevent.
+                  </h3>
+                </div>
+                {onDismissOnboarding && (
+                  <button
+                    type="button"
+                    onClick={onDismissOnboarding}
+                    className="btn btn--outline btn--sm"
+                  >
+                    Skip for now
+                  </button>
+                )}
+              </div>
+              <div className="mt-4 grid gap-4 text-xs leading-relaxed text-[#555555] sm:grid-cols-2 lg:grid-cols-4">
+                <div className="atlas-rule p-3.5">
+                  <strong className="block text-[#111111]">1. Analyze any problem</strong>
+                  <p className="mt-1">Paste error logs, a public URL, or a GitHub repo link in Problem Analyzer and toggle Beginner or Advanced mode.</p>
+                </div>
+                <div className="atlas-rule p-3.5">
+                  <strong className="block text-[#111111]">2. Understand risk scores</strong>
+                  <p className="mt-1">Risk Ledger scores upcoming releases (0–100) from real change signals, prior failures, and recalled memory.</p>
+                </div>
+                <div className="atlas-rule p-3.5">
+                  <strong className="block text-[#111111]">3. Retain team memory</strong>
+                  <p className="mt-1">Hindsight stores root causes and verified fixes privately for your account so future deploys warn you early.</p>
+                </div>
+                <div className="atlas-rule p-3.5">
+                  <strong className="block text-[#111111]">4. Learn &amp; revisit reports</strong>
+                  <p className="mt-1">Ask the AI DevOps Agent follow-up questions, save reports to Firestore, and export them as Markdown anytime.</p>
+                </div>
+              </div>
+              <div className="mt-4 flex flex-wrap gap-2.5">
+                <button type="button" onClick={() => scrollToTarget('#analyzer')} className="btn btn--red btn--sm">
+                  Open Problem Analyzer →
+                </button>
+                <button type="button" onClick={() => scrollToTarget('#agent')} className="btn btn--outline btn--sm">
+                  Ask Learning Assistant
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid gap-10 lg:grid-cols-12">
             {/* Risk insight callout + bar chart */}
             <div className="lg:col-span-7">
-              <div className="mb-4 flex items-baseline justify-between gap-4 border-b border-[rgba(17,17,17,0.18)] pb-3">
-                <span className="atlas-kicker">Deployment outcomes by service</span>
+              <div className="mb-4 flex flex-wrap items-baseline justify-between gap-4 border-b border-[rgba(17,17,17,0.18)] pb-3">
+                <span className="atlas-kicker">
+                  Deployment outcomes · {projectsCount} projects · {stats.openIncidents} open / {stats.resolvedIncidents} resolved · {savedAnalysesCount} analyses · {activityCount} events
+                </span>
                 <span className="atlas-kicker atlas-kicker--red">
                   Ink = passed · Vermilion = failed
                 </span>

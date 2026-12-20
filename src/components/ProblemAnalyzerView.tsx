@@ -1,7 +1,8 @@
-import { useState, type FormEvent } from 'react'
-import { ExternalLink, Trash2 } from 'lucide-react'
+import { useMemo, useState, type FormEvent } from 'react'
+import { Download, ExternalLink, Trash2 } from 'lucide-react'
 import { apiPost } from '../lib/api'
 import type {
+  ExplanationMode,
   GroqModelId,
   MemoryLogRecord,
   MemorySource,
@@ -12,8 +13,11 @@ import type {
 interface ProblemAnalyzerViewProps {
   bankId: string
   preferredModel: GroqModelId
+  explanationMode?: ExplanationMode
   memoryLogs: MemoryLogRecord[]
   savedAnalyses: ProblemAnalysisRecord[]
+  onChangeExplanationMode?: (mode: ExplanationMode) => void
+  onAskAssistant?: (analysis: ProblemAnalysisResult) => void
   onSaveAnalysis: (
     payload: Omit<ProblemAnalysisRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
   ) => Promise<string | undefined>
@@ -22,6 +26,59 @@ interface ProblemAnalyzerViewProps {
     analysis: ProblemAnalysisResult,
     savedId?: string
   ) => Promise<{ source: MemorySource; documentId?: string; connected?: boolean; message?: string }>
+}
+
+function downloadMarkdownReport(report: ProblemAnalysisResult) {
+  const lines = [
+    `# ${report.title}`,
+    `- **Severity:** ${report.severity}`,
+    `- **Domain:** ${report.domainLabel}`,
+    `- **Provider:** ${report.aiProvider}${report.modelUsed ? ` (${report.modelUsed})` : ''}`,
+    `- **Memory Source:** ${report.memorySource}`,
+    `- **Generated:** ${report.generatedAtIso}`,
+    '',
+    '## Summary',
+    report.problemSummary,
+    '',
+    '## Confirmed Evidence',
+    ...report.sections.confirmedEvidence.map((e) => `- ${e}`),
+    '',
+    '## Possible Causes (Unconfirmed)',
+    ...report.sections.possibleCauses.map((e) => `- ${e}`),
+    '',
+    '## Recommended Solution',
+    ...report.sections.howCanItBeSolved.map((s, i) => `${i + 1}. ${s}`),
+    '',
+    '## Prevention Strategy',
+    ...report.sections.howCanItBePrevented.map((p) => `- ${p}`),
+  ]
+  if (report.beginnerExplanation) {
+    lines.push(
+      '',
+      '## Beginner Explanation',
+      report.beginnerExplanation.simpleSummary,
+      '',
+      `**Example:** ${report.beginnerExplanation.practicalExample}`,
+      `**Next Step:** ${report.beginnerExplanation.whatToDoNext}`
+    )
+  }
+  if (report.advancedExplanation) {
+    lines.push(
+      '',
+      '## Advanced Technical Summary',
+      report.advancedExplanation.technicalSummary,
+      '',
+      `**Architecture:** ${report.advancedExplanation.architectureNotes}`,
+      `**Risks:** ${report.advancedExplanation.riskNotes}`
+    )
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' })
+  const href = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = href
+  a.download = `${report.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 48) || 'nexops-report'}.md`
+  a.click()
+  URL.revokeObjectURL(href)
 }
 
 function isSafeHttpUrl(raw?: string): boolean {
@@ -48,8 +105,11 @@ function formatDate(iso: string): string {
 export function ProblemAnalyzerView({
   bankId,
   preferredModel,
+  explanationMode = 'beginner',
   memoryLogs,
   savedAnalyses,
+  onChangeExplanationMode,
+  onAskAssistant,
   onSaveAnalysis,
   onDeleteAnalysis,
   onRetainAnalysis,
@@ -58,6 +118,29 @@ export function ProblemAnalyzerView({
   const [githubUrl, setGithubUrl] = useState('')
   const [text, setText] = useState('')
   const [errorLog, setErrorLog] = useState('')
+  const [localMode, setLocalMode] = useState<ExplanationMode>(explanationMode)
+  const [reportSearch, setReportSearch] = useState('')
+  const [severityFilter, setSeverityFilter] = useState<'all' | 'low' | 'medium' | 'high' | 'critical'>('all')
+
+  const activeMode = onChangeExplanationMode ? explanationMode : localMode
+  const setMode = (next: ExplanationMode) => {
+    setLocalMode(next)
+    onChangeExplanationMode?.(next)
+  }
+
+  const filteredReports = useMemo(() => {
+    const q = reportSearch.trim().toLowerCase()
+    return savedAnalyses.filter((item) => {
+      if (severityFilter !== 'all' && item.severity !== severityFilter) return false
+      if (!q) return true
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.problemSummary.toLowerCase().includes(q) ||
+        item.domainLabel.toLowerCase().includes(q) ||
+        (item.suggestedService || '').toLowerCase().includes(q)
+      )
+    })
+  }, [savedAnalyses, reportSearch, severityFilter])
 
   const [busy, setBusy] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -118,6 +201,7 @@ export function ProblemAnalyzerView({
         errorLog: trimmedLog || undefined,
         bankId,
         model: preferredModel,
+        explanationMode: activeMode,
         localMemories,
       })
 
@@ -255,9 +339,24 @@ export function ProblemAnalyzerView({
               Paste a public webpage URL, a public GitHub repository link, a problem statement, or build/deployment error logs. NEXOPS reads public content securely on the server, recalls matching historical incidents from memory, and explains what happened in plain language.
             </p>
           </div>
-        <div className="text-right font-[var(--mono)] text-[11px] uppercase tracking-wider text-[#555555] tabular-nums">
-          <div>Saved analyses: {savedAnalyses.length}</div>
-          <div>Model: {preferredModel}</div>
+        <div className="flex flex-col items-end gap-2 text-right font-[var(--mono)] text-[11px] uppercase tracking-wider text-[#555555] tabular-nums">
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMode('beginner')}
+              className={`btn btn--sm ${activeMode === 'beginner' ? '' : 'btn--outline'}`}
+            >
+              Beginner
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('advanced')}
+              className={`btn btn--sm ${activeMode === 'advanced' ? '' : 'btn--outline'}`}
+            >
+              Advanced
+            </button>
+          </div>
+          <div>Saved analyses: {savedAnalyses.length} · Model: {preferredModel}</div>
         </div>
       </div>
 
@@ -429,6 +528,22 @@ export function ProblemAnalyzerView({
             </div>
 
             <div className="flex flex-wrap gap-2">
+              {onAskAssistant && (
+                <button
+                  type="button"
+                  className="btn btn--outline btn--sm"
+                  onClick={() => onAskAssistant(activeResult)}
+                >
+                  Ask Assistant
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn--outline btn--sm"
+                onClick={() => downloadMarkdownReport(activeResult)}
+              >
+                <Download size={13} aria-hidden /> Export .md
+              </button>
               <button
                 type="button"
                 className="btn btn--outline btn--sm"
@@ -451,6 +566,87 @@ export function ProblemAnalyzerView({
               </button>
             </div>
           </div>
+
+          {/* Explanation Mode Card (Beginner vs Advanced) */}
+          {(activeResult.beginnerExplanation || activeResult.advancedExplanation) && (
+            <div className="mt-6 border border-[#111111] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[rgba(17,17,17,0.14)] pb-3">
+                <span className="atlas-kicker atlas-kicker--red">
+                  {activeMode === 'beginner'
+                    ? 'Beginner Explanation (Simple English)'
+                    : 'Advanced Technical Explanation'}
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMode('beginner')}
+                    className={`chip ${activeMode === 'beginner' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
+                  >
+                    Beginner
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('advanced')}
+                    className={`chip ${activeMode === 'advanced' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
+                  >
+                    Advanced
+                  </button>
+                </div>
+              </div>
+              {activeMode === 'beginner' && activeResult.beginnerExplanation ? (
+                <div className="mt-4 space-y-3 text-sm leading-relaxed text-[#111111]">
+                  <p>{activeResult.beginnerExplanation.simpleSummary}</p>
+                  {activeResult.beginnerExplanation.keyTerms.length > 0 && (
+                    <div className="grid gap-2 pt-1 sm:grid-cols-2">
+                      {activeResult.beginnerExplanation.keyTerms.map((k, i) => (
+                        <div key={i} className="atlas-rule p-3 text-xs">
+                          <strong className="uppercase text-[#B02A18]">{k.term}:</strong>{' '}
+                          <span className="text-[#555555]">{k.meaning}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {activeResult.beginnerExplanation.stepByStep.length > 0 && (
+                    <div className="atlas-rule p-3.5 text-xs">
+                      <span className="atlas-kicker">Step-by-step walkthrough</span>
+                      <ol className="mt-1.5 list-decimal space-y-1 pl-4 text-[#111111]">
+                        {activeResult.beginnerExplanation.stepByStep.map((step, i) => (
+                          <li key={i}>{step}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                  <p className="text-xs text-[#555555]">
+                    <strong className="text-[#111111]">Example:</strong>{' '}
+                    {activeResult.beginnerExplanation.practicalExample}
+                  </p>
+                  <p className="text-xs text-[#555555]">
+                    <strong className="text-[#111111]">What to do next:</strong>{' '}
+                    {activeResult.beginnerExplanation.whatToDoNext}
+                  </p>
+                </div>
+              ) : activeResult.advancedExplanation ? (
+                <div className="mt-4 grid gap-3 text-xs leading-relaxed md:grid-cols-2">
+                  <div className="atlas-rule p-3.5">
+                    <span className="atlas-kicker">Architecture &amp; Scope</span>
+                    <p className="mt-1.5 text-[#111111]">{activeResult.advancedExplanation.architectureNotes}</p>
+                  </div>
+                  <div className="atlas-rule p-3.5">
+                    <span className="atlas-kicker">Config &amp; Infra Notes</span>
+                    <p className="mt-1.5 text-[#111111]">{activeResult.advancedExplanation.configAndInfraNotes}</p>
+                  </div>
+                  <div className="atlas-rule p-3.5 md:col-span-2">
+                    <span className="atlas-kicker">Technical Recommendations</span>
+                    <ul className="mt-1.5 space-y-1 text-[#111111]">
+                      {activeResult.advancedExplanation.technicalRecommendations.map((r, i) => (
+                        <li key={i}>• {r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
 
           {/* Source & Technical Details Strip */}
           <div className="mt-6 grid gap-4 border-b border-[rgba(17,17,17,0.18)] pb-6 md:grid-cols-3">
@@ -632,6 +828,55 @@ export function ProblemAnalyzerView({
             </div>
           )}
 
+          {/* GitHub Repository Intelligence Snapshot (when repo URL analyzed) */}
+          {activeResult.githubReport && (
+            <div className="mt-8 border-t border-[rgba(17,17,17,0.18)] pt-6">
+              <div className="flex flex-wrap items-baseline justify-between gap-3">
+                <span className="atlas-kicker atlas-kicker--red">
+                  GitHub Repository Intelligence ({activeResult.githubReport.fullName})
+                </span>
+                <span className="font-[var(--mono)] text-[10px] uppercase tracking-wider text-[#555555]">
+                  branch: {activeResult.githubReport.defaultBranch || 'main'} ·{' '}
+                  {activeResult.githubReport.languages.slice(0, 3).join(', ') || 'n/a'}
+                </span>
+              </div>
+              <div className="mt-4 grid gap-4 md:grid-cols-3">
+                <div className="atlas-rule p-4">
+                  <span className="atlas-kicker">Stack &amp; Frameworks</span>
+                  <p className="mt-2 text-xs text-[#111111]">
+                    {activeResult.githubReport.detectedFrameworks.join(', ') || 'Not detected'}
+                  </p>
+                </div>
+                <div className="atlas-rule p-4">
+                  <span className="atlas-kicker">Manifests &amp; Configs</span>
+                  <p className="mt-2 text-xs text-[#111111]">
+                    {[...activeResult.githubReport.manifestFiles, ...activeResult.githubReport.configFiles]
+                      .slice(0, 8)
+                      .join(', ') || 'None detected'}
+                  </p>
+                </div>
+                <div className="atlas-rule p-4">
+                  <span className="atlas-kicker">CI/CD Workflows</span>
+                  <p className="mt-2 text-xs text-[#111111]">
+                    {activeResult.githubReport.ciWorkflows.length > 0
+                      ? activeResult.githubReport.ciWorkflows.join(', ')
+                      : 'None found under .github/workflows/'}
+                  </p>
+                </div>
+              </div>
+              {activeResult.githubReport.configRisks.length > 0 && (
+                <div className="mt-4 atlas-rule p-4">
+                  <span className="atlas-kicker atlas-kicker--red">Repository Config / CI Risks</span>
+                  <ul className="mt-2 space-y-1.5 text-xs text-[#111111]">
+                    {activeResult.githubReport.configRisks.map((risk, idx) => (
+                      <li key={idx}>• {risk}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Hindsight Historical Memory Comparison */}
           <div className="mt-8 border-t border-[rgba(17,17,17,0.18)] pt-6">
             <div className="flex flex-wrap items-baseline justify-between gap-3">
@@ -702,16 +947,37 @@ export function ProblemAnalyzerView({
 
       {/* Saved Analyses History */}
       <div>
-        <div className="mb-4 flex items-baseline justify-between gap-4">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <span className="atlas-kicker">Saved Problem Analyses (Cloud Firestore)</span>
-          <span className="font-[var(--mono)] text-[11px] text-[#555555] tabular-nums">
-            {savedAnalyses.length} stored
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              value={reportSearch}
+              onChange={(e) => setReportSearch(e.target.value)}
+              placeholder="Search reports…"
+              className="atlas-input w-48"
+            />
+            <select
+              value={severityFilter}
+              onChange={(e) =>
+                setSeverityFilter(e.target.value as 'all' | 'low' | 'medium' | 'high' | 'critical')
+              }
+              className="atlas-input w-32"
+            >
+              <option value="all">All severities</option>
+              <option value="critical">Critical</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+            <span className="font-[var(--mono)] text-[11px] text-[#555555] tabular-nums">
+              {filteredReports.length} / {savedAnalyses.length}
+            </span>
+          </div>
         </div>
 
-        {savedAnalyses.length > 0 ? (
+        {filteredReports.length > 0 ? (
           <ul className="divide-y divide-[rgba(17,17,17,0.18)] border border-[#111111] bg-white">
-            {savedAnalyses.map((item) => (
+            {filteredReports.map((item) => (
               <li
                 key={item.id}
                 className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"

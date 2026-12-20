@@ -16,6 +16,7 @@ export interface AuthenticatedUser {
   email?: string;
   emailVerified: boolean;
   name?: string;
+  signInProvider?: string;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -142,6 +143,7 @@ export async function verifyFirebaseIdToken(token: string): Promise<Authenticate
     email?: string;
     email_verified?: boolean;
     name?: string;
+    firebase?: { sign_in_provider?: string };
   }>(payloadSeg);
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -168,6 +170,10 @@ export async function verifyFirebaseIdToken(token: string): Promise<Authenticate
     email: typeof payload.email === 'string' ? payload.email : undefined,
     emailVerified: Boolean(payload.email_verified),
     name: typeof payload.name === 'string' ? payload.name : undefined,
+    signInProvider:
+      typeof payload.firebase?.sign_in_provider === 'string'
+        ? payload.firebase.sign_in_provider
+        : undefined,
   };
 }
 
@@ -189,7 +195,15 @@ export async function requireAuth(
   }
 
   try {
-    req.user = await verifyFirebaseIdToken(token);
+    const user = await verifyFirebaseIdToken(token);
+    if (user.signInProvider === 'password' && !user.emailVerified) {
+      res.status(403).json({
+        error: 'Please verify your email address before accessing NEXOPS APIs.',
+        code: 'EMAIL_NOT_VERIFIED',
+      });
+      return;
+    }
+    req.user = user;
     next();
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Invalid authentication token.';
