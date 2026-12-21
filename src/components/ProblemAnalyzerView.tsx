@@ -118,15 +118,10 @@ export function ProblemAnalyzerView({
   const [githubUrl, setGithubUrl] = useState('')
   const [text, setText] = useState('')
   const [errorLog, setErrorLog] = useState('')
-  const [localMode, setLocalMode] = useState<ExplanationMode>(explanationMode)
   const [reportSearch, setReportSearch] = useState('')
   const [severityFilter, setSeverityFilter] = useState<'all' | 'low' | 'medium' | 'high' | 'critical'>('all')
-
-  const activeMode = onChangeExplanationMode ? explanationMode : localMode
-  const setMode = (next: ExplanationMode) => {
-    setLocalMode(next)
-    onChangeExplanationMode?.(next)
-  }
+  const _unusedModeProps = { onChangeExplanationMode }
+  void _unusedModeProps
 
   const filteredReports = useMemo(() => {
     const q = reportSearch.trim().toLowerCase()
@@ -201,7 +196,7 @@ export function ProblemAnalyzerView({
         errorLog: trimmedLog || undefined,
         bankId,
         model: preferredModel,
-        explanationMode: activeMode,
+        explanationMode,
         localMemories,
       })
 
@@ -340,22 +335,6 @@ export function ProblemAnalyzerView({
             </p>
           </div>
         <div className="flex flex-col items-end gap-2 text-right font-[var(--mono)] text-[11px] uppercase tracking-wider text-[#555555] tabular-nums">
-          <div className="flex gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMode('beginner')}
-              className={`btn btn--sm ${activeMode === 'beginner' ? '' : 'btn--outline'}`}
-            >
-              Beginner
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('advanced')}
-              className={`btn btn--sm ${activeMode === 'advanced' ? '' : 'btn--outline'}`}
-            >
-              Advanced
-            </button>
-          </div>
           <div>Saved analyses: {savedAnalyses.length} · Model: {preferredModel}</div>
         </div>
       </div>
@@ -567,34 +546,16 @@ export function ProblemAnalyzerView({
             </div>
           </div>
 
-          {/* Explanation Mode Card (Beginner vs Advanced) */}
+          {/* Unified Plain-Language + Technical Explanation Card */}
           {(activeResult.beginnerExplanation || activeResult.advancedExplanation) && (
-            <div className="mt-6 border border-[#111111] p-5">
+            <div className="mt-6 border border-[#111111] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[rgba(17,17,17,0.14)] pb-3">
                 <span className="atlas-kicker atlas-kicker--red">
-                  {activeMode === 'beginner'
-                    ? 'Beginner Explanation (Simple English)'
-                    : 'Advanced Technical Explanation'}
+                  Clear Explanation &amp; Technical Details
                 </span>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setMode('beginner')}
-                    className={`chip ${activeMode === 'beginner' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
-                  >
-                    Beginner
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMode('advanced')}
-                    className={`chip ${activeMode === 'advanced' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
-                  >
-                    Advanced
-                  </button>
-                </div>
               </div>
-              {activeMode === 'beginner' && activeResult.beginnerExplanation ? (
-                <div className="mt-4 space-y-3 text-sm leading-relaxed text-[#111111]">
+              {activeResult.beginnerExplanation && (
+                <div className="space-y-3 text-sm leading-relaxed text-[#111111]">
                   <p>{activeResult.beginnerExplanation.simpleSummary}</p>
                   {activeResult.beginnerExplanation.keyTerms.length > 0 && (
                     <div className="grid gap-2 pt-1 sm:grid-cols-2">
@@ -625,8 +586,9 @@ export function ProblemAnalyzerView({
                     {activeResult.beginnerExplanation.whatToDoNext}
                   </p>
                 </div>
-              ) : activeResult.advancedExplanation ? (
-                <div className="mt-4 grid gap-3 text-xs leading-relaxed md:grid-cols-2">
+              )}
+              {activeResult.advancedExplanation && (
+                <div className="grid gap-3 border-t border-[rgba(17,17,17,0.12)] pt-4 text-xs leading-relaxed md:grid-cols-2">
                   <div className="atlas-rule p-3.5">
                     <span className="atlas-kicker">Architecture &amp; Scope</span>
                     <p className="mt-1.5 text-[#111111]">{activeResult.advancedExplanation.architectureNotes}</p>
@@ -644,7 +606,7 @@ export function ProblemAnalyzerView({
                     </ul>
                   </div>
                 </div>
-              ) : null}
+              )}
             </div>
           )}
 

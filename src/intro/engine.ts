@@ -17,7 +17,7 @@ export const STILL_T = 7.2;
 
 export function createEngine(
   parts: { stage: HTMLElement; canvas: HTMLCanvasElement },
-  opts: { rec: boolean; reduced: boolean; onFinish?: () => void }
+  opts: { rec: boolean; reduced: boolean; onFinish?: () => void; onError?: (err: unknown) => void }
 ): Engine {
   window.__LOOP = L;
   /* Scales the stage down (never up) to fit the window */
@@ -34,19 +34,23 @@ export function createEngine(
   let render: (t: number) => void = () => {};
   const tick = (now: number) => {
     if (disposed) return;
-    if (t0 === null) t0 = now;
-    let t = (now - t0) / 1000;
-    if (opts.onFinish && !finished && t >= 12.1) {
-      finished = true;
-      opts.onFinish();
-      return;
+    try {
+      if (t0 === null) t0 = now;
+      let t = (now - t0) / 1000;
+      if (opts.onFinish && !finished && t >= 12.1) {
+        finished = true;
+        opts.onFinish();
+        return;
+      }
+      if (t >= L) {
+        t0 = now;
+        t = 0;
+      }
+      render(t);
+      raf = requestAnimationFrame(tick);
+    } catch (err) {
+      opts.onError?.(err);
     }
-    if (t >= L) {
-      t0 = now;
-      t = 0;
-    }
-    render(t);
-    raf = requestAnimationFrame(tick);
   };
   const onKey = (e: KeyboardEvent) => {
     if (e.code === "Space" || e.key === "r" || e.key === "R") {
@@ -57,14 +61,24 @@ export function createEngine(
   };
   const playing = !opts.rec && !opts.reduced;
   if (playing) addEventListener("keydown", onKey);
-  window.__ready = fontsIn().then(() => {
-    if (disposed) return true;
-    render = createScene(parts.canvas, dpr(), buildScan(WORD));
-    window.__render = render;
-    render(opts.reduced && !opts.rec ? STILL_T : 0);
-    if (playing) raf = requestAnimationFrame(tick);
-    return true;
-  });
+  window.__ready = fontsIn()
+    .then(() => {
+      if (disposed) return true;
+      if (!parts.canvas.getContext("2d")) {
+        throw new Error("Canvas 2D context unavailable.");
+      }
+      render = createScene(parts.canvas, dpr(), buildScan(WORD));
+      window.__render = render;
+      render(opts.reduced && !opts.rec ? STILL_T : 0);
+      if (playing) raf = requestAnimationFrame(tick);
+      return true;
+    })
+    .catch((err) => {
+      if (!disposed) {
+        opts.onError?.(err);
+      }
+      return false;
+    });
   return {
     dispose() {
       disposed = true;

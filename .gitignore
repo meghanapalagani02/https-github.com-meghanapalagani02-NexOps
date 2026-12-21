@@ -7,3 +7,15 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Workspace artifacts and unreferenced scratch assets
+.aistudio/
+public/assets/aistudio/
+tmp/
+
+# OS & package manager debug logs
+Thumbs.db
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*

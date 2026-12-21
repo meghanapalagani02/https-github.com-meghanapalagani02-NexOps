@@ -20,6 +20,7 @@
         "explanationMode": { "type": "string", "enum": ["beginner", "advanced"] },
         "onboardingCompleted": { "type": "boolean" },
         "hindsightBankId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationPrefs": { "type": "object" },
         "lastLoginAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -245,6 +246,126 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "userId", "action", "resource", "status", "createdAt"]
+    },
+    "ServiceIntegration": {
+      "title": "ServiceIntegration",
+      "description": "User-owned non-secret metadata for a connected digital service (GitHub, Vercel, Firebase, cloud, website, API). Tokens and secrets are never stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["github", "vercel", "firebase", "cloud", "website", "api", "custom"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "target": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["connected", "error", "revoked", "unconfigured", "disconnected"] },
+        "monitoringEnabled": { "type": "boolean" },
+        "intervalMinutes": { "type": "number" },
+        "permissionsGranted": { "type": "array" },
+        "lastVerifiedAtIso": { "type": "string", "maxLength": 64 },
+        "lastCheckedAtIso": { "type": "string", "maxLength": 64 },
+        "lastStatusCode": { "type": "number" },
+        "lastLatencyMs": { "type": "number" },
+        "lastSslDaysRemaining": { "type": "number" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "dataOrigin": { "type": "string", "enum": ["live", "historical", "demo", "unavailable"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "provider", "label", "target", "status", "monitoringEnabled", "intervalMinutes", "dataOrigin", "createdAt", "updatedAt"]
+    },
+    "MonitoringCheck": {
+      "title": "MonitoringCheck",
+      "description": "Immutable live or historical monitoring check result for a connected user service.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "integrationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provider": { "type": "string", "enum": ["github", "vercel", "firebase", "cloud", "website", "api", "custom"] },
+        "target": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ok": { "type": "boolean" },
+        "statusCode": { "type": "number" },
+        "latencyMs": { "type": "number" },
+        "dataOrigin": { "type": "string", "enum": ["live", "historical", "demo", "unavailable"] },
+        "sslValid": { "type": "boolean" },
+        "sslDaysRemaining": { "type": "number" },
+        "sslIssuer": { "type": "string", "maxLength": 200 },
+        "sslValidTo": { "type": "string", "maxLength": 64 },
+        "signalSummary": { "type": "string", "maxLength": 500 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "recentFailureCount": { "type": "number" },
+        "checkedAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "integrationId", "provider", "target", "label", "ok", "dataOrigin", "signalSummary", "checkedAtIso", "createdAt"]
+    },
+    "EarlyWarning": {
+      "title": "EarlyWarning",
+      "description": "Evidence-backed early warning detected from monitoring signals, deployments, incidents, or Hindsight history.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "integrationId": { "type": "string", "maxLength": 128 },
+        "service": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["latency_degradation", "repeated_errors", "ssl_expiry", "deployment_failure", "build_failure", "abnormal_behavior", "recurring_incident"] },
+        "severity": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
+        "status": { "type": "string", "enum": ["active", "acknowledged", "resolved"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "whatDetected": { "type": "string", "maxLength": 1000 },
+        "whyItMightHappen": { "type": "string", "maxLength": 1000 },
+        "supportingEvidence": { "type": "array" },
+        "impactIfIgnored": { "type": "string", "maxLength": 1000 },
+        "whatToDoNow": { "type": "array" },
+        "howToPrevent": { "type": "array" },
+        "dataOrigin": { "type": "string", "enum": ["live", "historical", "demo", "unavailable"] },
+        "dedupKey": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "occurrenceCount": { "type": "number" },
+        "lastDetectedAtIso": { "type": "string", "maxLength": 64 },
+        "resolvedAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "service", "category", "severity", "status", "title", "whatDetected", "whyItMightHappen", "supportingEvidence", "impactIfIgnored", "whatToDoNow", "howToPrevent", "dataOrigin", "dedupKey", "occurrenceCount", "lastDetectedAtIso", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Immutable notification delivery log tracking honest channel delivery status and deduplication keys.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["email", "browser", "mobile_push"] },
+        "severity": { "type": "string", "enum": ["info", "warning", "high", "critical", "recovery"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1500 },
+        "dedupKey": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "deliveryStatus": { "type": "string", "enum": ["delivered", "failed", "skipped_duplicate", "skipped_preference", "unconfigured_channel"] },
+        "deliveryDetail": { "type": "string", "maxLength": 400 },
+        "providerMessageId": { "type": "string", "maxLength": 128 },
+        "relatedWarningId": { "type": "string", "maxLength": 128 },
+        "relatedIntegrationId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "channel", "severity", "title", "message", "dedupKey", "deliveryStatus", "createdAt"]
+    },
+    "OAuthVaultEnvelope": {
+      "title": "OAuthVaultEnvelope",
+      "description": "Opaque server-encrypted (AES-256-GCM, AAD-bound to uid+provider) OAuth token envelope. Never stores plaintext tokens.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["github", "vercel"] },
+        "accountLabel": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "providerUserId": { "type": "string", "maxLength": 128 },
+        "scopes": { "type": "array" },
+        "ciphertext": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        "iv": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authTag": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "keyVersion": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "expiresAtIso": { "type": "string", "maxLength": 64 },
+        "connectedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "provider", "accountLabel", "ciphertext", "iv", "authTag", "keyVersion", "connectedAtIso", "updatedAtIso", "updatedAt"]
     }
   },
   "firestore": {
@@ -287,6 +408,26 @@
     "/users/{userId}/activityLogs/{logId}": {
       "schema": { "$ref": "#/entities/ActivityLog" },
       "description": "User-scoped immutable audit trail of NEXOPS operations."
+    },
+    "/users/{userId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/ServiceIntegration" },
+      "description": "User-scoped non-secret metadata for connected digital services."
+    },
+    "/users/{userId}/monitoringChecks/{checkId}": {
+      "schema": { "$ref": "#/entities/MonitoringCheck" },
+      "description": "User-scoped immutable monitoring check history."
+    },
+    "/users/{userId}/earlyWarnings/{warningId}": {
+      "schema": { "$ref": "#/entities/EarlyWarning" },
+      "description": "User-scoped evidence-based early warnings."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User-scoped notification history and delivery outcomes."
+    },
+    "/users/{userId}/oauthVault/{provider}": {
+      "schema": { "$ref": "#/entities/OAuthVaultEnvelope" },
+      "description": "User-scoped opaque AES-256-GCM encrypted OAuth envelopes (no plaintext tokens)."
     }
   }
 }

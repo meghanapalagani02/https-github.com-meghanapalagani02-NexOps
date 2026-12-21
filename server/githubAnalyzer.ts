@@ -3,9 +3,10 @@ import { scrubSecrets } from './security.ts';
 import type { GitHubRepoReport, ProblemFetchStatus } from '../shared/types.ts';
 
 const MAX_GH_BYTES = 512 * 1024;
-const GH_HEADERS = {
+const GH_HEADERS: Record<string, string> = {
   Accept: 'application/vnd.github+json',
   'X-GitHub-Api-Version': '2022-11-28',
+  'User-Agent': 'NEXOPS-Analyzer/1.0',
 };
 
 export interface GitHubAnalyzeResult {
@@ -78,7 +79,10 @@ function detectFrameworks(deps: string[], configFiles: string[], languages: stri
   return Array.from(new Set(found)).slice(0, 10);
 }
 
-export async function analyzeGitHubRepo(rawUrl: string): Promise<GitHubAnalyzeResult> {
+export async function analyzeGitHubRepo(
+  rawUrl: string,
+  userAccessToken?: string
+): Promise<GitHubAnalyzeResult> {
   const gh = parseGitHubUrl(rawUrl);
   if (!gh || gh.type !== 'repo') {
     return {
@@ -88,8 +92,12 @@ export async function analyzeGitHubRepo(rawUrl: string): Promise<GitHubAnalyzeRe
     };
   }
 
+  const reqHeaders: Record<string, string> = userAccessToken?.trim()
+    ? { ...GH_HEADERS, Authorization: `Bearer ${userAccessToken.trim()}` }
+    : GH_HEADERS;
+
   const baseApi = `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}`;
-  const metaFetch = await safeFetchPublic(baseApi, GH_HEADERS);
+  const metaFetch = await safeFetchPublic(baseApi, reqHeaders);
   if (!metaFetch.ok) {
     return { ok: false, fetchStatus: metaFetch.fetchStatus, error: metaFetch.message };
   }
@@ -99,7 +107,9 @@ export async function analyzeGitHubRepo(rawUrl: string): Promise<GitHubAnalyzeRe
     return {
       ok: false,
       fetchStatus: 'login_required',
-      error: 'Repository not accessible publicly (it may be private, renamed, or deleted). Paste the README or config files manually instead.',
+      error: userAccessToken?.trim()
+        ? 'Repository not found or your connected GitHub account lacks access to it.'
+        : 'Repository not accessible publicly (it may be private, renamed, or deleted). Connect your own GitHub account via OAuth or paste the README/config manually.',
     };
   }
   if (r.status === 403 || r.status === 429) {
@@ -137,16 +147,18 @@ export async function analyzeGitHubRepo(rawUrl: string): Promise<GitHubAnalyzeRe
   const defaultBranch = meta.default_branch || 'main';
   let rateLimited = false;
 
-  // Fetch languages + tree in parallel (public, capped)
+  // Fetch languages + tree in parallel (capped)
   const [langRes, treeRes, pkgRes] = await Promise.all([
-    safeFetchPublic(`${baseApi}/languages`, GH_HEADERS),
+    safeFetchPublic(`${baseApi}/languages`, reqHeaders),
     safeFetchPublic(
       `${baseApi}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`,
-      GH_HEADERS
+      reqHeaders
     ),
     safeFetchPublic(`${baseApi}/contents/package.json?ref=${encodeURIComponent(defaultBranch)}`, {
       Accept: 'application/vnd.github.raw+json',
       'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'NEXOPS-Analyzer/1.0',
+      ...(userAccessToken?.trim() ? { Authorization: `Bearer ${userAccessToken.trim()}` } : {}),
     }),
   ]);
 

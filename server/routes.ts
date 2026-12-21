@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type NextFunction, type Response } from 'express';
 import { z } from 'zod';
 import { getFirebaseServerConfig, requireAuth } from './auth.ts';
@@ -29,7 +30,32 @@ import { fetchPublicSource, parseGitHubUrl } from './problemFetcher.ts';
 import { analyzeGitHubRepo } from './githubAnalyzer.ts';
 import { analyzeProblemWithGroq } from './problemAnalyzer.ts';
 import { formatLearningTopic, matchLearningTopic } from './learningTopics.ts';
-import { createSimpleRateLimiter, logEvent, scrubSecrets } from './security.ts';
+import { getIntegrationCatalog, verifyIntegrationConnection } from './integrations.ts';
+import { runMonitoringProbe } from './monitoring.ts';
+import { detectEarlyWarnings } from './earlyWarning.ts';
+import {
+  dispatchEmailNotification,
+  getNotificationChannelStatus,
+  meetsSeverityThreshold,
+  shouldSkipDuplicateNotification,
+} from './notifications.ts';
+import {
+  buildOAuthStateCookie,
+  createOAuthAuthorizationSession,
+  getUserOAuthConnectionStatuses,
+  getUserOAuthEnvelope,
+  getValidUserAccessToken,
+  revokeAndDisconnectOAuth,
+} from './oauth.ts';
+import type { EncryptedTokenEnvelope, OAuthProviderId } from './tokenVault.ts';
+import {
+  clearUserScheduledTargets,
+  getScheduledTargetsForUser,
+  getSchedulerRegistrySize,
+  runScheduledMonitoringCycle,
+  syncUserScheduledTargets,
+} from './scheduler.ts';
+import { createDistributedRateLimiter, getRateLimiterBackend, logEvent, scrubSecrets } from './security.ts';
 import type {
   GitHubRepoReport,
   IntegrationStatus,
@@ -40,17 +66,19 @@ import type {
 } from '../shared/types.ts';
 
 export const apiRouter = Router();
-const aiRateLimiter = createSimpleRateLimiter(30, 60_000);
+const aiRateLimiter = createDistributedRateLimiter('ai', 30, 60_000);
+const monitorRateLimiter = createDistributedRateLimiter('monitor', 25, 60_000);
 
 function rateLimitAi(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const key = req.user?.uid || req.ip || 'anon';
-  const check = aiRateLimiter(key);
-  if (!check.allowed) {
-    res.setHeader('Retry-After', String(check.retryAfterSec));
-    res.status(429).json({ error: `Rate limit exceeded. Retry in ${check.retryAfterSec}s.` });
-    return;
-  }
-  next();
+  void aiRateLimiter(key).then((check) => {
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({ error: `Rate limit exceeded. Retry in ${check.retryAfterSec}s.` });
+      return;
+    }
+    next();
+  });
 }
 
 // Minimal public liveness endpoint (exposes no secrets or config)
@@ -58,8 +86,53 @@ apiRouter.get('/health', (_req, res) => {
   res.json({ ok: true, service: 'nexops-api' });
 });
 
+// Scheduled cron hook protected by timing-safe CRON_SECRET comparison
+apiRouter.get('/cron/monitor', async (req, res) => {
+  const configured = (process.env.CRON_SECRET || '').trim();
+  if (!configured) {
+    res.status(503).json({
+      ok: false,
+      error: 'CRON_SECRET is not configured on the server. Scheduled monitoring is disabled until set.',
+    });
+    return;
+  }
+  const authHeader = req.get('authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const supplied = bearer || (req.get('x-cron-secret') || '').trim();
+  const a = Buffer.from(supplied, 'utf8');
+  const b = Buffer.from(configured, 'utf8');
+  if (!supplied || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(401).json({ ok: false, error: 'Unauthorized cron request.' });
+    return;
+  }
+  const summary = await runScheduledMonitoringCycle();
+  logEvent('info', 'cron_monitor_tick', {
+    ok: true,
+    checkedCount: summary.checkedCount,
+    failedProbeCount: summary.failedProbeCount,
+    warningsGenerated: summary.warningsGenerated,
+    notificationsSent: summary.notificationsDelivered,
+  });
+  res.json({
+    ok: true,
+    ...summary,
+  });
+});
+
 // Protect all other API routes with verified Firebase ID tokens
 apiRouter.use(requireAuth);
+
+function rateLimitMonitor(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const key = req.user?.uid || req.ip || 'anon';
+  void monitorRateLimiter(key).then((check) => {
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({ error: `Monitoring rate limit exceeded. Retry in ${check.retryAfterSec}s.` });
+      return;
+    }
+    next();
+  });
+}
 
 const localMemoryItemSchema = z.object({
   id: z.string().max(128),
@@ -274,7 +347,9 @@ apiRouter.post('/github/analyze', rateLimitAi, async (req: AuthenticatedRequest,
     res.status(400).json({ error: 'Invalid GitHub URL payload.', details: parsed.error.flatten() });
     return;
   }
-  const result = await analyzeGitHubRepo(parsed.data.githubUrl);
+  // Use ONLY this authenticated user's own GitHub OAuth token if connected
+  const ghAuth = await getValidUserAccessToken(req.user!.uid, 'github');
+  const result = await analyzeGitHubRepo(parsed.data.githubUrl, ghAuth.token);
   logEvent('info', 'github_analyze', {
     uid: req.user?.uid,
     ok: result.ok,
@@ -628,26 +703,15 @@ apiRouter.post('/agent/chat', rateLimitAi, async (req: AuthenticatedRequest, res
       )
     : '';
 
-  const isBeginner = (data.explanationMode || 'beginner') === 'beginner';
-  const systemPrompt = isBeginner
-    ? `You are NEXOPS, an intelligent DevOps Pipeline Agent & Student Learning Assistant.
-Mode: BEGINNER-FRIENDLY.
-For every explanation:
-1. Start with a simple plain-English definition.
-2. Explain why the concept or issue matters.
-3. Give one short practical example.
-4. Show clear step-by-step guidance.
-5. Add a brief technical note for learners who want to dig deeper.
-Strict grounding rules:
-- Distinguish clearly between confirmed evidence from recalled incidents/attached reports and general learning advice.
-- Never invent past incident IDs, fake metrics, or guaranteed probabilities.`
-    : `You are NEXOPS, an intelligent DevOps Pipeline Agent.
-Mode: ADVANCED TECHNICAL.
-Provide concise, architecture-level SRE reasoning grounded in recalled historical incidents, active deployment context, and any attached analysis report.
-Strict grounding rules:
-- Distinguish clearly between confirmed evidence and hypotheses.
-- Never invent past incident IDs, fake metrics, or guaranteed probabilities.
-- Keep responses structured and directly actionable.`;
+  const systemPrompt = `You are NEXOPS – Intelligent DevOps Risk & Memory Platform.
+Tagline: Detect Early. Explain Simply. Prevent Smartly.
+Maintain one unified, accessible response style suitable for students, business owners, non-technical users, and experienced developers alike:
+1. Start with a plain-English summary anyone can understand.
+2. Explain what happened or what the concept means and why it matters.
+3. Show concrete supporting evidence vs unconfirmed assumptions (never invent incident IDs, metrics, or guaranteed probabilities).
+4. Provide clear step-by-step actions to resolve or check the issue.
+5. Add practical prevention tips and a concise technical note with relevant technical details.
+6. Never execute or claim to have modified deployments, repositories, databases, or user infrastructure without explicit user approval.`;
 
   const messages = [
     { role: 'system' as const, content: systemPrompt },
@@ -720,7 +784,7 @@ Strict grounding rules:
   const learningTopic = matchLearningTopic(data.message);
   if (learningTopic) {
     res.json({
-      content: formatLearningTopic(learningTopic, isBeginner ? 'beginner' : 'advanced'),
+      content: `${formatLearningTopic(learningTopic, 'beginner')}\n\n${formatLearningTopic(learningTopic, 'advanced')}`,
       provider: 'student-reference',
       modelUsed: undefined,
       memorySource,
@@ -732,26 +796,16 @@ Strict grounding rules:
     return;
   }
 
-  const fallbackContent = isBeginner
-    ? [
-        `*(Beginner Learning Mode · Deterministic fallback — ${groqRes.error || 'GROQ_API_KEY not configured'}. Add GROQ_API_KEY for full live LLM tutoring.)*`,
-        reportLine,
-        `### Simple Explanation\n${det.headline}\n\n${det.reasoningSummary}`,
-        `### Why It Matters & What To Check First\n${mitigationLines}`,
-        `### Matching Past Incidents (${memorySource === 'local-demo' ? 'Local Workspace' : 'Hindsight'})\n${evidenceLines}`,
-        `### Technical Note\nEvidence score: ${det.evidenceScore}/100 (${det.riskLevel}) · Without-memory baseline: ${det.withoutMemoryScore}/100.`,
-      ]
-        .filter(Boolean)
-        .join('\n\n')
-    : [
-        `*(Deterministic fallback active — ${groqRes.error || 'GROQ_API_KEY not configured'}. Add GROQ_API_KEY in server secrets for full conversational LLM reasoning.)*`,
-        reportLine,
-        `### Evidence-Based Assessment\n${det.headline}\n\n${det.reasoningSummary}`,
-        `### Recalled Memory Evidence (${memorySource === 'local-demo' ? 'Local Workspace' : 'Hindsight'})\n${evidenceLines}`,
-        `### Preventive Actions\n${mitigationLines}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+  const fallbackContent = [
+    `*(Groq AI unavailable — ${groqRes.error || 'GROQ_API_KEY not configured'}. Showing honest evidence-based analysis instead.)*`,
+    reportLine,
+    `### Plain-Language Summary\n${det.headline}\n\n${det.reasoningSummary}`,
+    `### What To Do Next & How To Prevent It\n${mitigationLines}`,
+    `### Matching Past Incidents (${memorySource === 'local-demo' ? 'Local Workspace Memory' : 'Hindsight'})\n${evidenceLines}`,
+    `### Technical Details\nHeuristic evidence score: ${det.evidenceScore}/100 (${det.riskLevel}) · Without-memory baseline: ${det.withoutMemoryScore}/100. Not a guaranteed prediction.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   res.json({
     content: fallbackContent,
@@ -940,4 +994,457 @@ apiRouter.post('/problem/analyze', rateLimitAi, async (req: AuthenticatedRequest
   });
 
   res.json(analysis);
+});
+
+// ============================================================================
+// Universal Integration Center, Monitoring, Early Warnings & Notifications
+// ============================================================================
+
+const providerEnum = z.enum(['github', 'vercel', 'firebase', 'cloud', 'website', 'api', 'custom']);
+
+const integrationVerifySchema = z.object({
+  provider: providerEnum,
+  target: z.string().min(1).max(500),
+});
+
+const monitoringCheckSchema = z.object({
+  integrationId: z.string().min(1).max(128).optional(),
+  provider: providerEnum,
+  target: z.string().min(1).max(500),
+  label: z.string().min(1).max(120).optional(),
+});
+
+const warningsEvaluateSchema = z.object({
+  checks: z
+    .array(
+      z.object({
+        integrationId: z.string().min(1).max(128),
+        label: z.string().min(1).max(120),
+        provider: z.string().max(40),
+        target: z.string().max(500),
+        ok: z.boolean(),
+        statusCode: z.number().optional(),
+        latencyMs: z.number().optional(),
+        sslValid: z.boolean().optional(),
+        sslDaysRemaining: z.number().optional(),
+        sslIssuer: z.string().max(200).optional(),
+        sslValidTo: z.string().max(64).optional(),
+        errorMessage: z.string().max(500).optional(),
+        recentFailureCount: z.number().optional(),
+        dataOrigin: z.enum(['live', 'historical', 'demo', 'unavailable']),
+        checkedAtIso: z.string().max(64),
+      })
+    )
+    .max(200)
+    .default([]),
+  deployments: z
+    .array(
+      z.object({
+        service: z.string().max(120),
+        version: z.string().max(64).optional(),
+        environment: z.string().max(40).optional(),
+        status: z.string().max(40),
+        errorMessage: z.string().max(500).optional(),
+        createdAtIso: z.string().max(64).optional(),
+      })
+    )
+    .max(100)
+    .optional(),
+  incidents: z
+    .array(
+      z.object({
+        service: z.string().max(120),
+        title: z.string().max(200),
+        severity: z.string().max(40),
+        status: z.string().max(40).optional(),
+        rootCause: z.string().max(500).optional(),
+        createdAtIso: z.string().max(64).optional(),
+      })
+    )
+    .max(100)
+    .optional(),
+});
+
+const notificationSendSchema = z.object({
+  channel: z.enum(['email', 'browser', 'mobile_push']).default('email'),
+  severity: z.enum(['info', 'warning', 'high', 'critical', 'recovery']),
+  title: z.string().min(1).max(200),
+  message: z.string().min(1).max(1500),
+  dedupKey: z.string().min(1).max(180),
+  toEmail: z.string().max(320).optional(),
+  preferences: z
+    .object({
+      emailEnabled: z.boolean().default(false),
+      browserEnabled: z.boolean().default(false),
+      mobilePushEnabled: z.boolean().default(false),
+      minSeverity: z.enum(['warning', 'high', 'critical']).default('warning'),
+      cooldownMinutes: z.number().min(5).max(1440).default(60),
+      notifyOnRecovery: z.boolean().default(true),
+    })
+    .optional(),
+  recentNotifications: z
+    .array(
+      z.object({
+        dedupKey: z.string().max(180),
+        createdAtIso: z.string().max(64),
+        deliveryStatus: z.string().max(40).optional(),
+      })
+    )
+    .max(80)
+    .optional(),
+});
+
+const oauthEnvelopeSchema = z
+  .object({
+    provider: z.enum(['github', 'vercel']),
+    accountLabel: z.string().min(1).max(160),
+    providerUserId: z.string().max(128).optional(),
+    scopes: z.array(z.string().max(80)).max(20).default([]),
+    ciphertext: z.string().min(1).max(8192),
+    iv: z.string().min(1).max(128),
+    authTag: z.string().min(1).max(128),
+    keyVersion: z.string().min(1).max(40),
+    expiresAtIso: z.string().max(64).optional(),
+    connectedAtIso: z.string().max(64),
+    updatedAtIso: z.string().max(64),
+  })
+  .optional();
+
+function parseOAuthProviderParam(raw: string): OAuthProviderId | null {
+  if (raw === 'github' || raw === 'vercel') return raw;
+  return null;
+}
+
+const scheduleSyncSchema = z.object({
+  targets: z
+    .array(
+      z.object({
+        integrationId: z.string().min(1).max(128),
+        label: z.string().min(1).max(120),
+        provider: providerEnum,
+        target: z.string().min(1).max(500),
+        intervalMinutes: z.union([z.literal(5), z.literal(15), z.literal(30), z.literal(60), z.literal(360)]),
+        monitoringEnabled: z.boolean(),
+        lastCheckedAtIso: z.string().max(64).optional(),
+      })
+    )
+    .max(25),
+  preferences: z.object({
+    emailEnabled: z.boolean().default(false),
+    browserEnabled: z.boolean().default(false),
+    mobilePushEnabled: z.boolean().default(false),
+    minSeverity: z.enum(['warning', 'high', 'critical']).default('warning'),
+    cooldownMinutes: z.number().min(5).max(1440).default(60),
+    notifyOnRecovery: z.boolean().default(true),
+  }),
+});
+
+// Per-user OAuth connection status (never exposes plaintext tokens)
+apiRouter.get('/oauth/connections', (req: AuthenticatedRequest, res) => {
+  res.json({
+    ...getUserOAuthConnectionStatuses(req.user!.uid),
+    rateLimiterBackend: getRateLimiterBackend(),
+  });
+});
+
+// Restore opaque AES-256-GCM envelopes (AAD-bound to req.user.uid) & return statuses
+apiRouter.post('/oauth/connections/sync', (req: AuthenticatedRequest, res) => {
+  const schema = z.object({
+    githubEnvelope: oauthEnvelopeSchema,
+    vercelEnvelope: oauthEnvelopeSchema,
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid OAuth envelope payload.' });
+    return;
+  }
+  const statuses = getUserOAuthConnectionStatuses(req.user!.uid, {
+    github: (parsed.data.githubEnvelope as EncryptedTokenEnvelope | undefined) ?? null,
+    vercel: (parsed.data.vercelEnvelope as EncryptedTokenEnvelope | undefined) ?? null,
+  });
+  res.json({ ...statuses, rateLimiterBackend: getRateLimiterBackend() });
+});
+
+// Start per-user OAuth authorization flow with browser-bound CSRF state cookie
+apiRouter.post('/oauth/:provider/start', rateLimitMonitor, (req: AuthenticatedRequest, res) => {
+  const provider = parseOAuthProviderParam(req.params.provider);
+  if (!provider) {
+    res.status(400).json({ error: 'Unsupported OAuth provider. Use github or vercel.' });
+    return;
+  }
+  const session = createOAuthAuthorizationSession(req.user!.uid, provider);
+  if (!session.ok) {
+    res.status(400).json({
+      error: session.error,
+      missingEnvVars: session.missingEnvVars,
+    });
+    return;
+  }
+  res.setHeader('Set-Cookie', buildOAuthStateCookie(session.nonce, provider));
+  logEvent('info', 'oauth_start', { uid: req.user!.uid, provider });
+  res.json({
+    url: session.url,
+    callbackUrl: session.callbackUrl,
+    provider,
+  });
+});
+
+// Return opaque AES-256-GCM envelope so the owner can persist it in their own Firestore oauthVault doc
+apiRouter.get('/oauth/:provider/envelope', (req: AuthenticatedRequest, res) => {
+  const provider = parseOAuthProviderParam(req.params.provider);
+  if (!provider) {
+    res.status(400).json({ error: 'Unsupported OAuth provider.' });
+    return;
+  }
+  const envelope = getUserOAuthEnvelope(req.user!.uid, provider);
+  if (!envelope) {
+    res.status(404).json({ error: `No active ${provider} authorization found for this user.` });
+    return;
+  }
+  res.json({ envelope });
+});
+
+// Revoke upstream authorization & delete encrypted local token for this user ONLY
+apiRouter.post('/oauth/:provider/disconnect', rateLimitMonitor, async (req: AuthenticatedRequest, res) => {
+  const provider = parseOAuthProviderParam(req.params.provider);
+  if (!provider) {
+    res.status(400).json({ error: 'Unsupported OAuth provider.' });
+    return;
+  }
+  const envelopeParsed = oauthEnvelopeSchema.safeParse(req.body?.envelope);
+  const result = await revokeAndDisconnectOAuth(
+    req.user!.uid,
+    provider,
+    envelopeParsed.success ? ((envelopeParsed.data as EncryptedTokenEnvelope | undefined) ?? null) : null
+  );
+  res.json(result);
+});
+
+// Sync active monitoring targets into the scheduled monitoring registry for this authenticated user
+apiRouter.post('/monitoring/schedule/sync', rateLimitMonitor, (req: AuthenticatedRequest, res) => {
+  const parsed = scheduleSyncSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid schedule sync payload.', details: parsed.error.flatten() });
+    return;
+  }
+  const out = syncUserScheduledTargets(
+    req.user!.uid,
+    req.user!.email,
+    req.user!.emailVerified,
+    parsed.data.targets,
+    parsed.data.preferences
+  );
+  logEvent('info', 'monitoring_schedule_sync', {
+    uid: req.user!.uid,
+    registered: out.registered,
+    removed: out.removed,
+  });
+  res.json({
+    ok: true,
+    ...out,
+    registrySize: getSchedulerRegistrySize(),
+    persistenceMode: 'in-memory-registry',
+  });
+});
+
+apiRouter.post('/monitoring/schedule/clear', (req: AuthenticatedRequest, res) => {
+  const removed = clearUserScheduledTargets(req.user!.uid);
+  res.json({ ok: true, removed });
+});
+
+apiRouter.get('/monitoring/schedule/status', (req: AuthenticatedRequest, res) => {
+  const items = getScheduledTargetsForUser(req.user!.uid).map((e) => ({
+    integrationId: e.integrationId,
+    label: e.label,
+    provider: e.provider,
+    intervalMinutes: e.intervalMinutes,
+    lastCheckedAtIso: e.lastCheckedAtMs ? new Date(e.lastCheckedAtMs).toISOString() : undefined,
+    lastProbeOk: e.lastProbeOk,
+  }));
+  res.json({
+    registeredCount: items.length,
+    targets: items,
+    persistenceMode: 'in-memory-registry',
+  });
+});
+
+apiRouter.get('/integrations/catalog', (_req, res) => {
+  res.json({ providers: getIntegrationCatalog() });
+});
+
+apiRouter.post('/integrations/verify', rateLimitMonitor, async (req: AuthenticatedRequest, res) => {
+  const parsed = integrationVerifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid integration details.', details: parsed.error.flatten() });
+    return;
+  }
+  let userAccessToken: string | undefined;
+  let userOAuthScopes: string[] | undefined;
+  if (parsed.data.provider === 'github' || parsed.data.provider === 'vercel') {
+    const auth = await getValidUserAccessToken(req.user!.uid, parsed.data.provider);
+    userAccessToken = auth.token;
+    userOAuthScopes = auth.record?.scopes;
+  }
+  const result = await verifyIntegrationConnection(parsed.data.provider, parsed.data.target, {
+    userAccessToken,
+    userOAuthScopes,
+  });
+  logEvent('info', 'integration_verify', {
+    uid: req.user?.uid,
+    provider: parsed.data.provider,
+    verified: result.verified,
+    status: result.status,
+  });
+  res.json(result);
+});
+
+apiRouter.post('/monitoring/check', rateLimitMonitor, async (req: AuthenticatedRequest, res) => {
+  const parsed = monitoringCheckSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid monitoring check payload.', details: parsed.error.flatten() });
+    return;
+  }
+  let userAccessToken: string | undefined;
+  if (parsed.data.provider === 'github' || parsed.data.provider === 'vercel') {
+    const auth = await getValidUserAccessToken(req.user!.uid, parsed.data.provider);
+    userAccessToken = auth.token;
+  }
+  const probe = await runMonitoringProbe(parsed.data.provider, parsed.data.target, { userAccessToken });
+  logEvent('info', 'monitoring_check', {
+    uid: req.user?.uid,
+    provider: parsed.data.provider,
+    ok: probe.ok,
+    statusCode: probe.statusCode,
+  });
+  res.json(probe);
+});
+
+apiRouter.post('/warnings/evaluate', rateLimitMonitor, (req: AuthenticatedRequest, res) => {
+  const parsed = warningsEvaluateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid early warning payload.', details: parsed.error.flatten() });
+    return;
+  }
+  const evaluation = detectEarlyWarnings({
+    checks: parsed.data.checks,
+    deployments: parsed.data.deployments,
+    incidents: parsed.data.incidents,
+  });
+  logEvent('info', 'early_warnings_evaluate', {
+    uid: req.user?.uid,
+    warningCount: evaluation.warnings.length,
+    analyzedChecks: evaluation.analyzedChecks,
+  });
+  res.json(evaluation);
+});
+
+apiRouter.get('/notifications/channels', (_req, res) => {
+  res.json(getNotificationChannelStatus());
+});
+
+apiRouter.post('/notifications/send', rateLimitMonitor, async (req: AuthenticatedRequest, res) => {
+  const parsed = notificationSendSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid notification payload.', details: parsed.error.flatten() });
+    return;
+  }
+  const data = parsed.data;
+  const prefs = data.preferences || {
+    emailEnabled: true,
+    browserEnabled: false,
+    mobilePushEnabled: false,
+    minSeverity: 'warning' as const,
+    cooldownMinutes: 60,
+    notifyOnRecovery: true,
+  };
+
+  if (data.channel === 'mobile_push') {
+    res.json({
+      channel: 'mobile_push',
+      deliveryStatus: 'unconfigured_channel',
+      deliveryDetail: 'Mobile push notifications are reserved for future configuration and were not sent.',
+    });
+    return;
+  }
+
+  if (data.channel === 'browser') {
+    res.json({
+      channel: 'browser',
+      deliveryStatus: prefs.browserEnabled ? 'delivered' : 'skipped_preference',
+      deliveryDetail: prefs.browserEnabled
+        ? 'Browser notification handled client-side only when browser permission is granted.'
+        : 'Browser notifications are disabled in user preferences.',
+    });
+    return;
+  }
+
+  if (!prefs.emailEnabled) {
+    res.json({
+      channel: 'email',
+      deliveryStatus: 'skipped_preference',
+      deliveryDetail: 'Email alerts are turned off in notification preferences.',
+    });
+    return;
+  }
+
+  // Strictly enforce verified account email recipient — never trust arbitrary client toEmail
+  const verifiedEmail = (req.user?.email || '').trim().toLowerCase();
+  if (!verifiedEmail || !req.user?.emailVerified) {
+    res.status(403).json({
+      channel: 'email',
+      deliveryStatus: 'failed',
+      error: 'Email alerts require a verified email address on your signed-in account.',
+    });
+    return;
+  }
+  if (data.toEmail && data.toEmail.trim().toLowerCase() !== verifiedEmail) {
+    res.status(403).json({
+      channel: 'email',
+      deliveryStatus: 'failed',
+      error: 'Email alerts can only be sent to your verified account email address.',
+    });
+    return;
+  }
+
+  if (!meetsSeverityThreshold(data.severity, prefs)) {
+    res.json({
+      channel: 'email',
+      deliveryStatus: 'skipped_preference',
+      deliveryDetail: `Severity "${data.severity}" is below your minimum alert threshold ("${prefs.minSeverity}").`,
+    });
+    return;
+  }
+
+  if (
+    shouldSkipDuplicateNotification(
+      data.dedupKey,
+      data.severity,
+      data.recentNotifications || [],
+      prefs.cooldownMinutes
+    )
+  ) {
+    res.json({
+      channel: 'email',
+      deliveryStatus: 'skipped_duplicate',
+      deliveryDetail: `Duplicate alert suppressed within ${prefs.cooldownMinutes}-minute cooldown window.`,
+    });
+    return;
+  }
+
+  const result = await dispatchEmailNotification({
+    to: verifiedEmail,
+    subject: data.title,
+    bodyText: data.message,
+    severity: data.severity,
+    dedupKey: data.dedupKey,
+  });
+
+  logEvent('info', 'notification_send', {
+    uid: req.user?.uid,
+    channel: result.channel,
+    severity: data.severity,
+    deliveryStatus: result.deliveryStatus,
+  });
+
+  res.json(result);
 });

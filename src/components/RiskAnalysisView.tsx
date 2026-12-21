@@ -171,7 +171,7 @@ export function RiskAnalysisView({
               <div className="flex items-center gap-3">
                 <MoonIcon phase={result.evidenceScore / 100} size={32} />
                 <span className="font-[var(--display)] text-4xl font-extrabold">
-                  {result.evidenceScore}%
+                  {result.evidenceScore}/100
                 </span>
               </div>
             </div>
@@ -187,7 +187,7 @@ export function RiskAnalysisView({
                 <div className="border border-[rgba(17,17,17,0.18)] p-5">
                   <span className="atlas-kicker">Without Hindsight Memory</span>
                   <div className="mt-2 font-[var(--display)] text-3xl font-extrabold text-[#555555]">
-                    {result.withoutMemoryComparison.evidenceScore}% ·{' '}
+                    {result.withoutMemoryComparison.evidenceScore}/100 ·{' '}
                     {result.withoutMemoryComparison.riskLevel.toUpperCase()}
                   </div>
                   <p className="mt-2 text-sm text-[#555555]">
@@ -197,7 +197,7 @@ export function RiskAnalysisView({
                 <div className="border border-[#C8321E] bg-[#C8321E] p-5 text-white">
                   <span className="atlas-kicker atlas-kicker--inv">With History &amp; Memory</span>
                   <div className="mt-2 font-[var(--display)] text-3xl font-extrabold">
-                    {result.evidenceScore}% · {result.riskLevel.toUpperCase()}
+                    {result.evidenceScore}/100 · {result.riskLevel.toUpperCase()}
                   </div>
                   <p className="mt-2 text-sm text-[#FFF4F1]">
                     Surfaced {result.memoryUsedCount} supporting historical memory matches prior to production.
@@ -259,7 +259,7 @@ export function RiskAnalysisView({
                   {r.service} {r.version} ({r.environment})
                 </span>
                 <span className="font-[var(--mono)] uppercase text-[#555555]">
-                  {r.riskScore}% · {r.riskCategory} · {r.aiProvider}
+                  {r.riskScore}/100 · {r.riskCategory} · {r.aiProvider}
                 </span>
               </li>
             ))}

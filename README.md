@@ -1,6 +1,8 @@
-# NEXOPS — Intelligent DevOps Pipeline Agent
+# NEXOPS – Intelligent DevOps Risk & Memory Platform
 
-**NEXOPS** is an intelligent DevOps Pipeline Agent that remembers deployment failures and what caused them, so engineering teams can identify recurring failure patterns, assess deployment risk before production, and apply preventive actions grounded in past evidence.
+**Analyze • Remember • Prevent**
+
+**NEXOPS** is an Intelligent DevOps Risk & Memory Platform that remembers deployment failures and what caused them, so engineering teams and students can identify recurring failure patterns, assess deployment risk before production, and apply preventive actions grounded in past evidence.
 
 ---
 

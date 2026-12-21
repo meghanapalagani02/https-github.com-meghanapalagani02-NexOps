@@ -5,6 +5,8 @@ import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { apiCorsMiddleware } from './server/cors.ts';
 import { apiRouter } from './server/routes.ts';
+import { createOAuthCallbackRouter } from './server/oauth.ts';
+import { startBackgroundMonitor } from './server/scheduler.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -14,6 +16,9 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
+
+  // Mount OAuth callback routes before Vite/SPA catch-all
+  app.use('/auth/callback', createOAuthCallbackRouter());
 
   // Mount protected backend API routes
   app.use('/api', apiCorsMiddleware);
@@ -46,6 +51,7 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
+    startBackgroundMonitor();
     console.log(`NEXOPS server listening on http://localhost:${PORT}`);
   });
 }

@@ -9,13 +9,23 @@
       "includeFiles": "firebase-applet-config.json"
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron/monitor",
+      "schedule": "*/15 * * * *"
+    }
+  ],
   "rewrites": [
+    {
+      "source": "/auth/callback/(.*)",
+      "destination": "/api/index"
+    },
     {
       "source": "/api/(.*)",
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|auth/callback/).*)",
       "destination": "/index.html"
     }
   ],

@@ -23,14 +23,19 @@ import type {
   AgentChatMessage,
   AuthProviderType,
   DeploymentRecord,
+  EarlyWarningRecord,
   ExplanationMode,
   GroqModelId,
   IncidentRecord,
   MemoryLogRecord,
   MemoryReferenceRecord,
+  MonitoringCheckRecord,
+  NotificationPreferences,
+  NotificationRecord,
   ProblemAnalysisRecord,
   ProjectRecord,
   RiskAssessmentRecord,
+  ServiceIntegrationRecord,
   UserRole,
 } from '../../shared/types.ts';
 
@@ -56,6 +61,7 @@ export interface UserProfileData {
   explanationMode: ExplanationMode;
   onboardingCompleted: boolean;
   hindsightBankId: string;
+  notificationPrefs?: NotificationPreferences;
   createdAtIso?: string;
   lastLoginAtIso?: string;
 }
@@ -127,6 +133,7 @@ export async function ensureUserProfile(
           typeof d.hindsightBankId === 'string' && d.hindsightBankId.length >= 3
             ? d.hindsightBankId
             : 'nexops-pipeline-agent',
+        notificationPrefs: d.notificationPrefs as NotificationPreferences | undefined,
         createdAtIso: d.createdAt ? toIso(d.createdAt) : undefined,
         lastLoginAtIso: d.lastLoginAt ? toIso(d.lastLoginAt) : new Date().toISOString(),
       };
@@ -191,6 +198,7 @@ export async function updateUserPreferences(
       | 'displayName'
       | 'explanationMode'
       | 'onboardingCompleted'
+      | 'notificationPrefs'
     >
   >
 ): Promise<void> {
@@ -205,6 +213,19 @@ export async function updateUserPreferences(
     if (updates.explanationMode !== undefined) clean.explanationMode = updates.explanationMode;
     if (updates.onboardingCompleted !== undefined) {
       clean.onboardingCompleted = Boolean(updates.onboardingCompleted);
+    }
+    if (updates.notificationPrefs !== undefined) {
+      clean.notificationPrefs = {
+        emailEnabled: Boolean(updates.notificationPrefs.emailEnabled),
+        browserEnabled: Boolean(updates.notificationPrefs.browserEnabled),
+        mobilePushEnabled: Boolean(updates.notificationPrefs.mobilePushEnabled),
+        ...(updates.notificationPrefs.notifyEmail
+          ? { notifyEmail: updates.notificationPrefs.notifyEmail.trim().slice(0, 320) }
+          : {}),
+        minSeverity: updates.notificationPrefs.minSeverity,
+        cooldownMinutes: Math.max(5, Math.min(1440, Math.round(updates.notificationPrefs.cooldownMinutes || 60))),
+        notifyOnRecovery: Boolean(updates.notificationPrefs.notifyOnRecovery),
+      };
     }
     await updateDoc(doc(db, 'users', uid), clean);
   } catch (err) {
@@ -1106,6 +1127,484 @@ export async function updateProblemAnalysis(
 
 export async function deleteProblemAnalysis(uid: string, id: string): Promise<void> {
   const path = `users/${uid}/problemAnalyses/${id}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// ============================================================================
+// Universal Service Integrations, Monitoring Checks, Early Warnings & Alerts
+// ============================================================================
+
+export async function loadServiceIntegrations(uid: string): Promise<ServiceIntegrationRecord[]> {
+  const path = `users/${uid}/integrations`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        provider: data.provider as ServiceIntegrationRecord['provider'],
+        label: String(data.label || ''),
+        target: String(data.target || ''),
+        status: (data.status || 'disconnected') as ServiceIntegrationRecord['status'],
+        monitoringEnabled: Boolean(data.monitoringEnabled),
+        intervalMinutes: (data.intervalMinutes || 60) as ServiceIntegrationRecord['intervalMinutes'],
+        permissionsGranted: Array.isArray(data.permissionsGranted)
+          ? data.permissionsGranted.map(String)
+          : undefined,
+        lastVerifiedAtIso: data.lastVerifiedAtIso ? String(data.lastVerifiedAtIso) : undefined,
+        lastCheckedAtIso: data.lastCheckedAtIso ? String(data.lastCheckedAtIso) : undefined,
+        lastStatusCode: typeof data.lastStatusCode === 'number' ? data.lastStatusCode : undefined,
+        lastLatencyMs: typeof data.lastLatencyMs === 'number' ? data.lastLatencyMs : undefined,
+        lastSslDaysRemaining:
+          typeof data.lastSslDaysRemaining === 'number' ? data.lastSslDaysRemaining : undefined,
+        lastError: data.lastError ? String(data.lastError) : undefined,
+        dataOrigin: (data.dataOrigin || 'unavailable') as ServiceIntegrationRecord['dataOrigin'],
+        hasEncryptedCredential: Boolean(data.hasEncryptedCredential),
+        createdAtIso: toIso(data.createdAt),
+        updatedAtIso: toIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createServiceIntegration(
+  uid: string,
+  payload: Omit<ServiceIntegrationRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/integrations`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      provider: payload.provider,
+      label: payload.label.trim().slice(0, 120),
+      target: payload.target.trim().slice(0, 500),
+      status: payload.status,
+      monitoringEnabled: Boolean(payload.monitoringEnabled),
+      intervalMinutes: payload.intervalMinutes,
+      dataOrigin: payload.dataOrigin,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.permissionsGranted?.length) {
+      clean.permissionsGranted = payload.permissionsGranted.slice(0, 12);
+    }
+    if (payload.lastVerifiedAtIso) clean.lastVerifiedAtIso = payload.lastVerifiedAtIso.slice(0, 64);
+    if (payload.lastCheckedAtIso) clean.lastCheckedAtIso = payload.lastCheckedAtIso.slice(0, 64);
+    if (typeof payload.lastStatusCode === 'number') clean.lastStatusCode = payload.lastStatusCode;
+    if (typeof payload.lastLatencyMs === 'number') clean.lastLatencyMs = Math.max(0, Math.min(120000, payload.lastLatencyMs));
+    if (typeof payload.lastSslDaysRemaining === 'number') {
+      clean.lastSslDaysRemaining = Math.max(-3650, Math.min(3650, payload.lastSslDaysRemaining));
+    }
+    if (payload.lastError) clean.lastError = payload.lastError.slice(0, 500);
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateServiceIntegration(
+  uid: string,
+  id: string,
+  updates: Partial<ServiceIntegrationRecord>
+): Promise<void> {
+  const path = `users/${uid}/integrations/${id}`;
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    const allowed: Array<keyof ServiceIntegrationRecord> = [
+      'label',
+      'target',
+      'status',
+      'monitoringEnabled',
+      'intervalMinutes',
+      'permissionsGranted',
+      'lastVerifiedAtIso',
+      'lastCheckedAtIso',
+      'lastStatusCode',
+      'lastLatencyMs',
+      'lastSslDaysRemaining',
+      'lastError',
+      'dataOrigin',
+    ];
+    for (const key of allowed) {
+      if (updates[key] !== undefined) clean[key] = updates[key];
+    }
+    await updateDoc(doc(db, path), clean);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteServiceIntegration(uid: string, id: string): Promise<void> {
+  const path = `users/${uid}/integrations/${id}`;
+  try {
+    await deleteDoc(doc(db, path));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function loadMonitoringChecks(uid: string): Promise<MonitoringCheckRecord[]> {
+  const path = `users/${uid}/monitoringChecks`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        integrationId: String(data.integrationId || ''),
+        provider: data.provider as MonitoringCheckRecord['provider'],
+        target: String(data.target || ''),
+        label: String(data.label || ''),
+        ok: Boolean(data.ok),
+        statusCode: typeof data.statusCode === 'number' ? data.statusCode : undefined,
+        latencyMs: typeof data.latencyMs === 'number' ? data.latencyMs : undefined,
+        dataOrigin: (data.dataOrigin || 'unavailable') as MonitoringCheckRecord['dataOrigin'],
+        sslValid: typeof data.sslValid === 'boolean' ? data.sslValid : undefined,
+        sslDaysRemaining:
+          typeof data.sslDaysRemaining === 'number' ? data.sslDaysRemaining : undefined,
+        sslIssuer: data.sslIssuer ? String(data.sslIssuer) : undefined,
+        sslValidTo: data.sslValidTo ? String(data.sslValidTo) : undefined,
+        signalSummary: String(data.signalSummary || ''),
+        errorMessage: data.errorMessage ? String(data.errorMessage) : undefined,
+        recentFailureCount:
+          typeof data.recentFailureCount === 'number' ? data.recentFailureCount : undefined,
+        checkedAtIso: String(data.checkedAtIso || toIso(data.createdAt)),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createMonitoringCheck(
+  uid: string,
+  payload: Omit<MonitoringCheckRecord, 'id' | 'ownerId'>
+): Promise<string> {
+  const path = `users/${uid}/monitoringChecks`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      integrationId: payload.integrationId.slice(0, 128),
+      provider: payload.provider,
+      target: payload.target.slice(0, 500),
+      label: payload.label.slice(0, 120),
+      ok: Boolean(payload.ok),
+      dataOrigin: payload.dataOrigin,
+      signalSummary: payload.signalSummary.slice(0, 500),
+      checkedAtIso: payload.checkedAtIso.slice(0, 64),
+      createdAt: serverTimestamp(),
+    };
+    if (typeof payload.statusCode === 'number') clean.statusCode = payload.statusCode;
+    if (typeof payload.latencyMs === 'number') {
+      clean.latencyMs = Math.max(0, Math.min(120000, payload.latencyMs));
+    }
+    if (typeof payload.sslValid === 'boolean') clean.sslValid = payload.sslValid;
+    if (typeof payload.sslDaysRemaining === 'number') {
+      clean.sslDaysRemaining = Math.max(-3650, Math.min(3650, payload.sslDaysRemaining));
+    }
+    if (payload.sslIssuer) clean.sslIssuer = payload.sslIssuer.slice(0, 200);
+    if (payload.sslValidTo) clean.sslValidTo = payload.sslValidTo.slice(0, 64);
+    if (payload.errorMessage) clean.errorMessage = payload.errorMessage.slice(0, 500);
+    if (typeof payload.recentFailureCount === 'number') {
+      clean.recentFailureCount = Math.max(0, Math.min(1000, payload.recentFailureCount));
+    }
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function loadEarlyWarnings(uid: string): Promise<EarlyWarningRecord[]> {
+  const path = `users/${uid}/earlyWarnings`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('updatedAt', 'desc'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        integrationId: data.integrationId ? String(data.integrationId) : undefined,
+        service: String(data.service || ''),
+        category: data.category as EarlyWarningRecord['category'],
+        severity: (data.severity || 'medium') as EarlyWarningRecord['severity'],
+        status: (data.status || 'active') as EarlyWarningRecord['status'],
+        title: String(data.title || ''),
+        whatDetected: String(data.whatDetected || ''),
+        whyItMightHappen: String(data.whyItMightHappen || ''),
+        supportingEvidence: Array.isArray(data.supportingEvidence)
+          ? data.supportingEvidence.map(String)
+          : [],
+        impactIfIgnored: String(data.impactIfIgnored || ''),
+        whatToDoNow: Array.isArray(data.whatToDoNow) ? data.whatToDoNow.map(String) : [],
+        howToPrevent: Array.isArray(data.howToPrevent) ? data.howToPrevent.map(String) : [],
+        dataOrigin: (data.dataOrigin || 'historical') as EarlyWarningRecord['dataOrigin'],
+        dedupKey: String(data.dedupKey || d.id),
+        occurrenceCount: typeof data.occurrenceCount === 'number' ? data.occurrenceCount : 1,
+        lastDetectedAtIso: String(data.lastDetectedAtIso || toIso(data.updatedAt)),
+        resolvedAtIso: data.resolvedAtIso ? String(data.resolvedAtIso) : undefined,
+        createdAtIso: toIso(data.createdAt),
+        updatedAtIso: toIso(data.updatedAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createEarlyWarning(
+  uid: string,
+  payload: Omit<EarlyWarningRecord, 'id' | 'ownerId' | 'createdAtIso' | 'updatedAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/earlyWarnings`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      service: payload.service.slice(0, 120),
+      category: payload.category,
+      severity: payload.severity,
+      status: payload.status,
+      title: payload.title.slice(0, 200),
+      whatDetected: payload.whatDetected.slice(0, 1000),
+      whyItMightHappen: payload.whyItMightHappen.slice(0, 1000),
+      supportingEvidence: payload.supportingEvidence.slice(0, 12),
+      impactIfIgnored: payload.impactIfIgnored.slice(0, 1000),
+      whatToDoNow: payload.whatToDoNow.slice(0, 10),
+      howToPrevent: payload.howToPrevent.slice(0, 10),
+      dataOrigin: payload.dataOrigin,
+      dedupKey: payload.dedupKey.slice(0, 180),
+      occurrenceCount: Math.max(1, Math.min(100000, payload.occurrenceCount || 1)),
+      lastDetectedAtIso: payload.lastDetectedAtIso.slice(0, 64),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.integrationId) clean.integrationId = payload.integrationId.slice(0, 128);
+    if (payload.resolvedAtIso) clean.resolvedAtIso = payload.resolvedAtIso.slice(0, 64);
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateEarlyWarning(
+  uid: string,
+  id: string,
+  updates: Partial<
+    Pick<
+      EarlyWarningRecord,
+      | 'status'
+      | 'severity'
+      | 'whatDetected'
+      | 'whyItMightHappen'
+      | 'supportingEvidence'
+      | 'impactIfIgnored'
+      | 'whatToDoNow'
+      | 'howToPrevent'
+      | 'occurrenceCount'
+      | 'lastDetectedAtIso'
+      | 'resolvedAtIso'
+    >
+  >
+): Promise<void> {
+  const path = `users/${uid}/earlyWarnings/${id}`;
+  try {
+    const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    for (const [key, val] of Object.entries(updates)) {
+      if (val !== undefined) clean[key] = val;
+    }
+    await updateDoc(doc(db, path), clean);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function loadNotifications(uid: string): Promise<NotificationRecord[]> {
+  const path = `users/${uid}/notifications`;
+  try {
+    const q = query(
+      collection(db, path),
+      where('ownerId', '==', uid),
+      orderBy('createdAt', 'desc'),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        ownerId: String(data.ownerId),
+        channel: data.channel as NotificationRecord['channel'],
+        severity: data.severity as NotificationRecord['severity'],
+        title: String(data.title || ''),
+        message: String(data.message || ''),
+        dedupKey: String(data.dedupKey || ''),
+        deliveryStatus: data.deliveryStatus as NotificationRecord['deliveryStatus'],
+        deliveryDetail: data.deliveryDetail ? String(data.deliveryDetail) : undefined,
+        providerMessageId: data.providerMessageId ? String(data.providerMessageId) : undefined,
+        relatedWarningId: data.relatedWarningId ? String(data.relatedWarningId) : undefined,
+        relatedIntegrationId: data.relatedIntegrationId
+          ? String(data.relatedIntegrationId)
+          : undefined,
+        createdAtIso: toIso(data.createdAt),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createNotificationLog(
+  uid: string,
+  payload: Omit<NotificationRecord, 'id' | 'ownerId' | 'createdAtIso'>
+): Promise<string> {
+  const path = `users/${uid}/notifications`;
+  try {
+    const clean: Record<string, unknown> = {
+      ownerId: uid,
+      channel: payload.channel,
+      severity: payload.severity,
+      title: payload.title.slice(0, 200),
+      message: payload.message.slice(0, 1500),
+      dedupKey: payload.dedupKey.slice(0, 180),
+      deliveryStatus: payload.deliveryStatus,
+      createdAt: serverTimestamp(),
+    };
+    if (payload.deliveryDetail) clean.deliveryDetail = payload.deliveryDetail.slice(0, 400);
+    if (payload.providerMessageId) clean.providerMessageId = payload.providerMessageId.slice(0, 128);
+    if (payload.relatedWarningId) clean.relatedWarningId = payload.relatedWarningId.slice(0, 128);
+    if (payload.relatedIntegrationId) {
+      clean.relatedIntegrationId = payload.relatedIntegrationId.slice(0, 128);
+    }
+    const ref = await addDoc(collection(db, path), clean);
+    return ref.id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function clearMonitoringHistoryData(uid: string): Promise<void> {
+  const targets = ['monitoringChecks', 'earlyWarnings', 'notifications'] as const;
+  for (const colName of targets) {
+    const path = `users/${uid}/${colName}`;
+    try {
+      const q = query(collection(db, path), where('ownerId', '==', uid), limit(100));
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        await deleteDoc(doc(db, path, d.id));
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  }
+}
+
+export interface StoredEncryptedOAuthEnvelope {
+  provider: 'github' | 'vercel';
+  accountLabel: string;
+  providerUserId?: string;
+  scopes: string[];
+  ciphertext: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
+  expiresAtIso?: string;
+  connectedAtIso: string;
+  updatedAtIso: string;
+}
+
+export async function saveOAuthVaultEnvelope(
+  uid: string,
+  envelope: StoredEncryptedOAuthEnvelope
+): Promise<void> {
+  const path = `users/${uid}/oauthVault/${envelope.provider}`;
+  try {
+    await setDoc(doc(db, path), {
+      ownerId: uid,
+      provider: envelope.provider,
+      accountLabel: envelope.accountLabel.slice(0, 160),
+      ...(envelope.providerUserId ? { providerUserId: envelope.providerUserId.slice(0, 128) } : {}),
+      scopes: Array.isArray(envelope.scopes) ? envelope.scopes.slice(0, 20) : [],
+      ciphertext: envelope.ciphertext,
+      iv: envelope.iv,
+      authTag: envelope.authTag,
+      keyVersion: envelope.keyVersion.slice(0, 40),
+      ...(envelope.expiresAtIso ? { expiresAtIso: envelope.expiresAtIso.slice(0, 64) } : {}),
+      connectedAtIso: envelope.connectedAtIso.slice(0, 64),
+      updatedAtIso: envelope.updatedAtIso.slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function loadOAuthVaultEnvelopes(
+  uid: string
+): Promise<Partial<Record<'github' | 'vercel', StoredEncryptedOAuthEnvelope>>> {
+  const path = `users/${uid}/oauthVault`;
+  try {
+    const q = query(collection(db, path), where('ownerId', '==', uid), limit(10));
+    const snap = await getDocs(q);
+    const out: Partial<Record<'github' | 'vercel', StoredEncryptedOAuthEnvelope>> = {};
+    for (const d of snap.docs) {
+      const data = d.data();
+      const rawProvider = data.provider;
+      if ((rawProvider === 'github' || rawProvider === 'vercel') && typeof data.ciphertext === 'string') {
+        const provider: 'github' | 'vercel' = rawProvider;
+        out[provider] = {
+          provider,
+          accountLabel: String(data.accountLabel || provider),
+          providerUserId: typeof data.providerUserId === 'string' ? data.providerUserId : undefined,
+          scopes: Array.isArray(data.scopes) ? data.scopes.map(String) : [],
+          ciphertext: data.ciphertext,
+          iv: String(data.iv || ''),
+          authTag: String(data.authTag || ''),
+          keyVersion: String(data.keyVersion || ''),
+          expiresAtIso: typeof data.expiresAtIso === 'string' ? data.expiresAtIso : undefined,
+          connectedAtIso: String(data.connectedAtIso || ''),
+          updatedAtIso: String(data.updatedAtIso || ''),
+        };
+      }
+    }
+    return out;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function deleteOAuthVaultEnvelope(
+  uid: string,
+  provider: 'github' | 'vercel'
+): Promise<void> {
+  const path = `users/${uid}/oauthVault/${provider}`;
   try {
     await deleteDoc(doc(db, path));
   } catch (err) {

@@ -4,34 +4,48 @@ import { auth } from './lib/firebase'
 import { detectAuthProvider, isPasswordUserUnverified } from './lib/authValidation'
 import { apiGet, apiPost } from './lib/api'
 import {
+  clearMonitoringHistoryData,
   clearSyntheticDemoData,
   createAgentMessage,
   createDeployment,
+  createEarlyWarning,
   createIncident,
   createMemoryLog,
   createMemoryReference,
+  createMonitoringCheck,
+  createNotificationLog,
   createProblemAnalysis,
   createProject,
   createRiskAssessment,
+  createServiceIntegration,
   deleteProblemAnalysis,
   deleteProject,
+  deleteServiceIntegration,
   ensureUserProfile,
   loadActivityLogs,
   loadAgentMessages,
   loadDeployments,
+  loadEarlyWarnings,
   loadIncidents,
   loadMemoryLogs,
+  loadMonitoringChecks,
+  loadNotifications,
+  loadOAuthVaultEnvelopes,
   loadProblemAnalyses,
   loadProjects,
   loadRiskAssessments,
+  loadServiceIntegrations,
   logActivity,
   seedSyntheticDemoWorkspace,
   updateDeployment,
+  updateEarlyWarning,
   updateIncident,
   updateProblemAnalysis,
+  updateServiceIntegration,
   updateUserPreferences,
   type UserProfileData,
 } from './lib/firestoreStore'
+import { showBrowserNotification } from './lib/browserNotifications'
 import { startLenis, stopLenis, scrollToTarget } from './atlas/lenis'
 import { useClock, useScrollProgress } from './atlas/hooks'
 import AtlasNav, { LogoMark } from './components/atlas/AtlasNav'
@@ -52,17 +66,29 @@ import { CaseStudyModal } from './components/CaseStudyModal'
 import type {
   ActivityLogRecord,
   AgentChatMessage,
+  DataOrigin,
   DeploymentRecord,
+  EarlyWarningCategory,
+  EarlyWarningRecord,
   ExplanationMode,
   GroqModelId,
   IncidentRecord,
+  IncidentSeverity,
+  IntegrationConnectionStatus,
+  IntegrationProviderId,
   IntegrationStatus,
   MemoryLogRecord,
   MemorySource,
+  MonitoringCheckRecord,
+  MonitoringIntervalMinutes,
+  NotificationDeliveryStatus,
+  NotificationPreferences,
+  NotificationRecord,
   ProblemAnalysisRecord,
   ProblemAnalysisResult,
   ProjectRecord,
   RiskAssessmentRecord,
+  ServiceIntegrationRecord,
   RiskAssessmentResult,
 } from '../shared/types.ts'
 
@@ -90,7 +116,7 @@ function HeroSection({ onOpenCaseStudy }: { onOpenCaseStudy: () => void }) {
         <div className="hero__vignette" aria-hidden />
         <div className="hero__copy">
           <p className="atlas-kicker atlas-kicker--red" style={{ marginBottom: 14 }}>
-            NEXOPS · Intelligent DevOps Pipeline Agent
+            NEXOPS · Analyze • Remember • Prevent
           </p>
           <h1 className="hero__title">
             <span className="mask">
@@ -200,6 +226,10 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [riskHistory, setRiskHistory] = useState<RiskAssessmentRecord[]>([])
   const [activityLogs, setActivityLogs] = useState<ActivityLogRecord[]>([])
+  const [serviceIntegrations, setServiceIntegrations] = useState<ServiceIntegrationRecord[]>([])
+  const [monitoringChecks, setMonitoringChecks] = useState<MonitoringCheckRecord[]>([])
+  const [earlyWarnings, setEarlyWarnings] = useState<EarlyWarningRecord[]>([])
+  const [notificationLogs, setNotificationLogs] = useState<NotificationRecord[]>([])
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null)
 
   const [selectedDeployment, setSelectedDeployment] = useState<DeploymentRecord | null>(null)
@@ -265,16 +295,21 @@ export default function App() {
       }
       setProfile(prof)
       if (!prof.onboardingCompleted) setShowOnboarding(true)
-      const [deps, incs, mems, msgs, analyses, projs, risks, logs] = await Promise.all([
-        loadDeployments(u.uid),
-        loadIncidents(u.uid),
-        loadMemoryLogs(u.uid),
-        loadAgentMessages(u.uid),
-        loadProblemAnalyses(u.uid),
-        loadProjects(u.uid).catch(() => []),
-        loadRiskAssessments(u.uid).catch(() => []),
-        loadActivityLogs(u.uid).catch(() => []),
-      ])
+      const [deps, incs, mems, msgs, analyses, projs, risks, logs, svcs, chks, warns, notifs] =
+        await Promise.all([
+          loadDeployments(u.uid),
+          loadIncidents(u.uid),
+          loadMemoryLogs(u.uid),
+          loadAgentMessages(u.uid),
+          loadProblemAnalyses(u.uid),
+          loadProjects(u.uid).catch(() => []),
+          loadRiskAssessments(u.uid).catch(() => []),
+          loadActivityLogs(u.uid).catch(() => []),
+          loadServiceIntegrations(u.uid).catch(() => []),
+          loadMonitoringChecks(u.uid).catch(() => []),
+          loadEarlyWarnings(u.uid).catch(() => []),
+          loadNotifications(u.uid).catch(() => []),
+        ])
       setDeployments(deps)
       setIncidents(incs)
       setMemoryLogs(mems)
@@ -283,6 +318,20 @@ export default function App() {
       setProjects(projs)
       setRiskHistory(risks)
       setActivityLogs(logs)
+      setServiceIntegrations(svcs)
+      setMonitoringChecks(chks)
+      setEarlyWarnings(warns)
+      setNotificationLogs(notifs)
+
+      // Restore opaque AES-256-GCM OAuth envelopes (AAD-bound to u.uid) for serverless cold-start resilience
+      void loadOAuthVaultEnvelopes(u.uid)
+        .then((envelopes) =>
+          apiPost('/api/oauth/connections/sync', {
+            githubEnvelope: envelopes.github,
+            vercelEnvelope: envelopes.vercel,
+          })
+        )
+        .catch(() => {})
     } catch (err) {
       console.error('Failed to load workspace:', err)
     }
@@ -293,6 +342,38 @@ export default function App() {
     void loadWorkspace(user)
     void refreshIntegrations()
   }, [user, isUnverifiedPasswordUser, authVersion, loadWorkspace, refreshIntegrations])
+
+  // Keep scheduled monitoring registry synced with this authenticated user's enabled services & prefs
+  useEffect(() => {
+    if (!user || isUnverifiedPasswordUser) return
+    const enabledTargets = serviceIntegrations
+      .filter((s) => s.monitoringEnabled)
+      .slice(0, 25)
+      .map((s) => ({
+        integrationId: s.id,
+        label: s.label,
+        provider: s.provider,
+        target: s.target,
+        intervalMinutes: s.intervalMinutes,
+        monitoringEnabled: s.monitoringEnabled,
+        lastCheckedAtIso: s.lastCheckedAtIso,
+      }))
+    const prefs = profile?.notificationPrefs || {
+      emailEnabled: false,
+      browserEnabled: false,
+      mobilePushEnabled: false,
+      minSeverity: 'warning' as const,
+      cooldownMinutes: 60,
+      notifyOnRecovery: true,
+    }
+    const timer = window.setTimeout(() => {
+      void apiPost('/api/monitoring/schedule/sync', {
+        targets: enabledTargets,
+        preferences: prefs,
+      }).catch(() => {})
+    }, 600)
+    return () => window.clearTimeout(timer)
+  }, [user, isUnverifiedPasswordUser, serviceIntegrations, profile?.notificationPrefs])
 
   const bankId = profile?.hindsightBankId || 'nexops-pipeline-agent'
   const preferredModel: GroqModelId = profile?.preferredGroqModel || 'openai/gpt-oss-120b'
@@ -616,7 +697,7 @@ export default function App() {
       resource: 'riskAssessment',
       resourceId: riskId,
       status: 'ok',
-      detail: `${dep.service} ${dep.version} -> ${result.evidenceScore}% (${result.riskLevel})`,
+      detail: `${dep.service} ${dep.version} -> ${result.evidenceScore}/100 (${result.riskLevel})`,
     })
     setDeployments((prev) =>
       prev.map((d) =>
@@ -963,9 +1044,377 @@ export default function App() {
             lastLoginAtIso={profile?.lastLoginAtIso}
             projects={projects}
             activityLogs={activityLogs}
+            serviceIntegrations={serviceIntegrations}
+            monitoringChecks={monitoringChecks}
+            earlyWarnings={earlyWarnings}
+            notifications={notificationLogs}
+            notificationPrefs={profile?.notificationPrefs}
             onSavePreferences={handleSavePreferences}
             onCreateProject={handleCreateProject}
             onDeleteProject={handleDeleteProject}
+            onConnectIntegration={async ({ provider, label, target, intervalMinutes }) => {
+              const verify = await apiPost<{
+                verified: boolean
+                status: IntegrationConnectionStatus
+                dataOrigin: DataOrigin
+                permissionsGranted: string[]
+                target: string
+                statusCode?: number
+                latencyMs?: number
+                sslDaysRemaining?: number
+                sslValid?: boolean
+                sslIssuer?: string
+                sslValidTo?: string
+                signalSummary: string
+                error?: string
+                checkedAtIso: string
+              }>('/api/integrations/verify', { provider, target })
+
+              const id = await createServiceIntegration(user.uid, {
+                provider,
+                label,
+                target: verify.target === '[REDACTED]' ? target.slice(0, 80) : verify.target,
+                status: verify.status,
+                monitoringEnabled: verify.verified,
+                intervalMinutes,
+                permissionsGranted: verify.permissionsGranted,
+                lastVerifiedAtIso: verify.verified ? verify.checkedAtIso : undefined,
+                lastCheckedAtIso: verify.checkedAtIso,
+                lastStatusCode: verify.statusCode,
+                lastLatencyMs: verify.latencyMs,
+                lastSslDaysRemaining: verify.sslDaysRemaining,
+                lastError: verify.error,
+                dataOrigin: verify.dataOrigin,
+              })
+
+              await createMonitoringCheck(user.uid, {
+                integrationId: id,
+                provider,
+                target: verify.target === '[REDACTED]' ? 'redacted' : verify.target,
+                label,
+                ok: verify.verified,
+                statusCode: verify.statusCode,
+                latencyMs: verify.latencyMs,
+                dataOrigin: verify.dataOrigin,
+                sslValid: verify.sslValid,
+                sslDaysRemaining: verify.sslDaysRemaining,
+                sslIssuer: verify.sslIssuer,
+                sslValidTo: verify.sslValidTo,
+                signalSummary: verify.signalSummary,
+                errorMessage: verify.error,
+                checkedAtIso: verify.checkedAtIso,
+              })
+
+              await logActivity(user.uid, {
+                action: 'connect',
+                resource: 'integration',
+                resourceId: id,
+                status: verify.verified ? 'ok' : 'warning',
+                detail: `${provider}:${label} (${verify.status})`,
+              })
+
+              const [svcs, chks, logs] = await Promise.all([
+                loadServiceIntegrations(user.uid).catch(() => serviceIntegrations),
+                loadMonitoringChecks(user.uid).catch(() => monitoringChecks),
+                loadActivityLogs(user.uid).catch(() => activityLogs),
+              ])
+              setServiceIntegrations(svcs)
+              setMonitoringChecks(chks)
+              setActivityLogs(logs)
+
+              return {
+                verified: verify.verified,
+                status: verify.status,
+                message: verify.verified
+                  ? `Verified & connected "${label}": ${verify.signalSummary}`
+                  : `Saved as ${verify.status} (NOT connected): ${verify.error || verify.signalSummary}`,
+              }
+            }}
+            onRunMonitoringCheck={async (integration) => {
+              const probe = await apiPost<{
+                ok: boolean
+                statusCode?: number
+                latencyMs?: number
+                dataOrigin: DataOrigin
+                sslValid?: boolean
+                sslDaysRemaining?: number
+                sslIssuer?: string
+                sslValidTo?: string
+                signalSummary: string
+                errorMessage?: string
+                recentFailureCount?: number
+                checkedAtIso: string
+              }>('/api/monitoring/check', {
+                integrationId: integration.id,
+                provider: integration.provider,
+                target: integration.target,
+                label: integration.label,
+              })
+
+              await createMonitoringCheck(user.uid, {
+                integrationId: integration.id,
+                provider: integration.provider,
+                target: integration.target,
+                label: integration.label,
+                ok: probe.ok,
+                statusCode: probe.statusCode,
+                latencyMs: probe.latencyMs,
+                dataOrigin: probe.dataOrigin,
+                sslValid: probe.sslValid,
+                sslDaysRemaining: probe.sslDaysRemaining,
+                sslIssuer: probe.sslIssuer,
+                sslValidTo: probe.sslValidTo,
+                signalSummary: probe.signalSummary,
+                errorMessage: probe.errorMessage,
+                recentFailureCount: probe.recentFailureCount,
+                checkedAtIso: probe.checkedAtIso,
+              })
+
+              const nextStatus: IntegrationConnectionStatus = probe.ok
+                ? 'connected'
+                : probe.statusCode === 401 || probe.statusCode === 403
+                  ? 'revoked'
+                  : 'error'
+              await updateServiceIntegration(user.uid, integration.id, {
+                status: nextStatus,
+                lastCheckedAtIso: probe.checkedAtIso,
+                ...(probe.ok ? { lastVerifiedAtIso: probe.checkedAtIso } : {}),
+                ...(typeof probe.statusCode === 'number' ? { lastStatusCode: probe.statusCode } : {}),
+                ...(typeof probe.latencyMs === 'number' ? { lastLatencyMs: probe.latencyMs } : {}),
+                ...(typeof probe.sslDaysRemaining === 'number'
+                  ? { lastSslDaysRemaining: probe.sslDaysRemaining }
+                  : {}),
+                lastError: probe.errorMessage || '',
+                dataOrigin: probe.dataOrigin,
+              })
+
+              const [svcs, chks] = await Promise.all([
+                loadServiceIntegrations(user.uid).catch(() => serviceIntegrations),
+                loadMonitoringChecks(user.uid).catch(() => monitoringChecks),
+              ])
+              setServiceIntegrations(svcs)
+              setMonitoringChecks(chks)
+
+              return {
+                ok: probe.ok,
+                message: `${integration.label}: ${probe.signalSummary}`,
+              }
+            }}
+            onToggleIntegrationMonitoring={async (integration) => {
+              await updateServiceIntegration(user.uid, integration.id, {
+                monitoringEnabled: !integration.monitoringEnabled,
+              })
+              setServiceIntegrations((prev) =>
+                prev.map((x) =>
+                  x.id === integration.id ? { ...x, monitoringEnabled: !x.monitoringEnabled } : x
+                )
+              )
+            }}
+            onDisconnectIntegration={async (id) => {
+              await deleteServiceIntegration(user.uid, id)
+              await logActivity(user.uid, {
+                action: 'disconnect',
+                resource: 'integration',
+                resourceId: id,
+                status: 'ok',
+              })
+              setServiceIntegrations((prev) => prev.filter((x) => x.id !== id))
+              notify('Service disconnected and removed.')
+            }}
+            onEvaluateEarlyWarnings={async () => {
+              const evalRes = await apiPost<{
+                warnings: Array<{
+                  integrationId?: string
+                  service: string
+                  category: EarlyWarningCategory
+                  severity: IncidentSeverity
+                  title: string
+                  whatDetected: string
+                  whyItMightHappen: string
+                  supportingEvidence: string[]
+                  impactIfIgnored: string
+                  whatToDoNow: string[]
+                  howToPrevent: string[]
+                  dataOrigin: DataOrigin
+                  dedupKey: string
+                }>
+                basisNotice: string
+                evaluatedAtIso: string
+              }>('/api/warnings/evaluate', {
+                checks: monitoringChecks.slice(0, 100),
+                deployments: deployments
+                  .filter((d) => !d.isSynthetic)
+                  .slice(0, 60)
+                  .map((d) => ({
+                    service: d.service,
+                    version: d.version,
+                    environment: d.environment,
+                    status: d.status,
+                    errorMessage: d.errorMessage,
+                    createdAtIso: d.createdAtIso,
+                  })),
+                incidents: incidents
+                  .filter((i) => !i.isSynthetic)
+                  .slice(0, 60)
+                  .map((i) => ({
+                    service: i.service,
+                    title: i.title,
+                    severity: i.severity,
+                    status: i.status,
+                    rootCause: i.rootCause,
+                    createdAtIso: i.createdAtIso,
+                  })),
+              })
+
+              for (const w of evalRes.warnings) {
+                const existing = earlyWarnings.find(
+                  (ew) => ew.dedupKey === w.dedupKey && ew.status !== 'resolved'
+                )
+                if (existing) {
+                  await updateEarlyWarning(user.uid, existing.id, {
+                    severity: w.severity,
+                    whatDetected: w.whatDetected,
+                    whyItMightHappen: w.whyItMightHappen,
+                    supportingEvidence: w.supportingEvidence,
+                    impactIfIgnored: w.impactIfIgnored,
+                    whatToDoNow: w.whatToDoNow,
+                    howToPrevent: w.howToPrevent,
+                    occurrenceCount: existing.occurrenceCount + 1,
+                    lastDetectedAtIso: evalRes.evaluatedAtIso,
+                  })
+                } else {
+                  await createEarlyWarning(user.uid, {
+                    ...w,
+                    status: 'active',
+                    occurrenceCount: 1,
+                    lastDetectedAtIso: evalRes.evaluatedAtIso,
+                  })
+                  if (
+                    profile?.notificationPrefs?.browserEnabled &&
+                    (w.severity === 'high' || w.severity === 'critical')
+                  ) {
+                    const shown = showBrowserNotification(`NEXOPS Warning: ${w.service}`, w.title)
+                    await createNotificationLog(user.uid, {
+                      channel: 'browser',
+                      severity: w.severity === 'critical' ? 'critical' : 'high',
+                      title: w.title,
+                      message: w.whatDetected,
+                      dedupKey: w.dedupKey,
+                      deliveryStatus: shown.delivered ? 'delivered' : 'failed',
+                      deliveryDetail: shown.detail,
+                    })
+                  }
+                }
+              }
+
+              const [warns, notifs] = await Promise.all([
+                loadEarlyWarnings(user.uid).catch(() => earlyWarnings),
+                loadNotifications(user.uid).catch(() => notificationLogs),
+              ])
+              setEarlyWarnings(warns)
+              setNotificationLogs(notifs)
+
+              return {
+                count: evalRes.warnings.length,
+                message:
+                  evalRes.warnings.length > 0
+                    ? `Detected ${evalRes.warnings.length} evidence-backed warning(s). ${evalRes.basisNotice}`
+                    : `No warning thresholds triggered. ${evalRes.basisNotice}`,
+              }
+            }}
+            onUpdateWarningStatus={async (id, status) => {
+              await updateEarlyWarning(user.uid, id, {
+                status,
+                ...(status === 'resolved' ? { resolvedAtIso: new Date().toISOString() } : {}),
+              })
+              setEarlyWarnings((prev) =>
+                prev.map((w) => (w.id === id ? { ...w, status } : w))
+              )
+            }}
+            onSaveNotificationPrefs={async (prefs) => {
+              await updateUserPreferences(user.uid, { notificationPrefs: prefs })
+              setProfile((prev) => (prev ? { ...prev, notificationPrefs: prefs } : prev))
+            }}
+            onSendTestNotification={async (prefs) => {
+              const title = 'NEXOPS Test Alert'
+              const message = 'This confirms your notification channel and alert rules.'
+              const dedupKey = `test-alert:${user.uid}`
+              if (prefs.browserEnabled) {
+                const shown = showBrowserNotification(title, message)
+                await createNotificationLog(user.uid, {
+                  channel: 'browser',
+                  severity: 'warning',
+                  title,
+                  message,
+                  dedupKey,
+                  deliveryStatus: shown.delivered ? 'delivered' : 'failed',
+                  deliveryDetail: shown.detail,
+                })
+              }
+              const res = await apiPost<{
+                deliveryStatus: NotificationDeliveryStatus
+                deliveryDetail: string
+                providerMessageId?: string
+              }>('/api/notifications/send', {
+                channel: 'email',
+                severity: 'warning',
+                title,
+                message,
+                dedupKey,
+                preferences: prefs,
+                recentNotifications: notificationLogs.slice(0, 30).map((n) => ({
+                  dedupKey: n.dedupKey,
+                  createdAtIso: n.createdAtIso,
+                  deliveryStatus: n.deliveryStatus,
+                })),
+              })
+              await createNotificationLog(user.uid, {
+                channel: 'email',
+                severity: 'warning',
+                title,
+                message,
+                dedupKey,
+                deliveryStatus: res.deliveryStatus,
+                deliveryDetail: res.deliveryDetail,
+                providerMessageId: res.providerMessageId,
+              })
+              setNotificationLogs(await loadNotifications(user.uid).catch(() => notificationLogs))
+              return { status: res.deliveryStatus, detail: res.deliveryDetail }
+            }}
+            onExportUserData={() => {
+              const bundle = {
+                exportedAtIso: new Date().toISOString(),
+                email: user.email,
+                projects,
+                serviceIntegrations,
+                monitoringChecks,
+                earlyWarnings,
+                notifications: notificationLogs,
+                deployments,
+                incidents,
+                riskHistory,
+                savedAnalyses,
+              }
+              const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+              const href = URL.createObjectURL(blob)
+              const a = document.createElement('a')
+              a.href = href
+              a.download = `nexops-export-${new Date().toISOString().slice(0, 10)}.json`
+              a.click()
+              URL.revokeObjectURL(href)
+              notify('Workspace JSON exported.')
+            }}
+            onClearMonitoringHistory={async () => {
+              await clearMonitoringHistoryData(user.uid)
+              setMonitoringChecks([])
+              setEarlyWarnings([])
+              setNotificationLogs([])
+              await logActivity(user.uid, {
+                action: 'delete',
+                resource: 'monitoringHistory',
+                status: 'ok',
+              })
+            }}
             onRefreshStatus={refreshIntegrations}
             onRefreshAuthProfile={async () => {
               if (auth.currentUser) {
@@ -1079,7 +1528,7 @@ export default function App() {
               </div>
 
               <p className="foot__copy">
-                NEXOPS — Intelligent DevOps Pipeline Agent backed by Hindsight, Groq, and Cloud Firestore.
+                NEXOPS – Intelligent DevOps Risk &amp; Memory Platform · Analyze • Remember • Prevent.
                 {user.email ? ` Signed in as ${user.email}.` : ''}
               </p>
             </div>

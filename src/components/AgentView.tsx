@@ -47,17 +47,10 @@ export function AgentView({
 }: AgentViewProps) {
   const [input, setInput] = useState('')
   const [contextId, setContextId] = useState(selectedDeployment?.id || deployments[0]?.id || '')
-  const [localMode, setLocalMode] = useState<ExplanationMode>(explanationMode)
   const [busy, setBusy] = useState(false)
   const [evidence, setEvidence] = useState<RecalledMemoryItem[]>([])
   const [evidenceSource, setEvidenceSource] = useState<MemorySource | null>(null)
   const [localError, setLocalError] = useState<string | null>(null)
-
-  const activeMode = onChangeExplanationMode ? explanationMode : localMode
-  const setMode = (next: ExplanationMode) => {
-    setLocalMode(next)
-    onChangeExplanationMode?.(next)
-  }
 
   const attached = deployments.find((d) => d.id === contextId) || selectedDeployment || null
 
@@ -82,7 +75,7 @@ export function AgentView({
         message: text,
         bankId,
         model: preferredModel,
-        explanationMode: activeMode,
+        explanationMode,
         history,
         analysisContext: analysisContext
           ? {
@@ -159,22 +152,9 @@ export function AgentView({
                   ))}
                 </select>
               </div>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setMode('beginner')}
-                  className={`chip ${activeMode === 'beginner' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
-                >
-                  Beginner
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode('advanced')}
-                  className={`chip ${activeMode === 'advanced' ? 'border-[#111111] font-semibold text-[#111111]' : ''}`}
-                >
-                  Advanced
-                </button>
-              </div>
+              <span className="font-[var(--mono)] text-[10px] uppercase tracking-wider text-[#555555]">
+                Unified explanation · Plain + Technical
+              </span>
             </div>
 
             {analysisContext && (
@@ -200,26 +180,17 @@ export function AgentView({
                 {messages.length === 0 ? (
                   <div className="space-y-4">
                     <p className="text-sm leading-relaxed text-[#555555]">
-                      {activeMode === 'beginner'
-                        ? 'Ask a DevOps or coding concept question in plain English, or describe an error you want explained step by step.'
-                        : 'Ask NEXOPS to inspect a deployment, correlate failure logs against Hindsight memory, and recommend concrete preventive guardrails.'}
+                      Ask any question in plain language — a concept you want to learn, a website warning, a deployment failure, or an error log. NEXOPS explains clearly with supporting evidence and technical details.
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      {(activeMode === 'beginner'
-                        ? [
-                            'What is DevOps?',
-                            'What is CI/CD?',
-                            'What is an API?',
-                            'What are environment variables?',
-                            'What is a build error?',
-                            'What is persistent AI memory?',
-                          ]
-                        : [
-                            'Is payments-api v2.14.0 safe to deploy based on past incidents?',
-                            'Which database configuration changes caused prior rollbacks?',
-                            'Suggest preventive checks before promoting to production.',
-                          ]
-                      ).map((q) => (
+                      {[
+                        'Why did my website return a 502 error?',
+                        'What is an SSL certificate expiry warning?',
+                        'What is DevOps?',
+                        'What is an API?',
+                        'Which database changes caused prior rollbacks?',
+                        'Suggest preventive checks before deploying.',
+                      ].map((q) => (
                         <button
                           key={q}
                           type="button"

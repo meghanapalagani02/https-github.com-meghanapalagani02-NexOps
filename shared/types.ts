@@ -399,3 +399,163 @@ export interface ProblemAnalysisRecord extends ProblemAnalysisResult {
   createdAtIso: string;
   updatedAtIso: string;
 }
+
+// ============================================================================
+// Universal Integration Center, Monitoring, Early Warnings & Notifications
+// ============================================================================
+
+export type IntegrationProviderId =
+  | 'github'
+  | 'vercel'
+  | 'firebase'
+  | 'cloud'
+  | 'website'
+  | 'api'
+  | 'custom';
+
+export type IntegrationConnectionStatus =
+  | 'connected'
+  | 'error'
+  | 'revoked'
+  | 'unconfigured'
+  | 'disconnected';
+
+export type DataOrigin = 'live' | 'historical' | 'demo' | 'unavailable';
+
+export type MonitoringIntervalMinutes = 5 | 15 | 30 | 60 | 360;
+
+export interface IntegrationProviderDescriptor {
+  id: IntegrationProviderId;
+  name: string;
+  category: 'code' | 'deployment' | 'cloud' | 'endpoint';
+  description: string;
+  authMethod: 'public_probe' | 'server_env_token' | 'oauth_ready' | 'firebase_project';
+  requiredPermissions: string[];
+  requiredEnvVars: string[];
+  configuredOnServer: boolean;
+  supportsMonitoring: boolean;
+  supportsSslCheck: boolean;
+}
+
+export interface ServiceIntegrationRecord {
+  id: string;
+  ownerId: string;
+  provider: IntegrationProviderId;
+  label: string;
+  target: string; // URL, owner/repo, Vercel project ID, or Firebase project ID (NEVER a token/secret)
+  status: IntegrationConnectionStatus;
+  monitoringEnabled: boolean;
+  intervalMinutes: MonitoringIntervalMinutes;
+  permissionsGranted?: string[];
+  lastVerifiedAtIso?: string;
+  lastCheckedAtIso?: string;
+  lastStatusCode?: number;
+  lastLatencyMs?: number;
+  lastSslDaysRemaining?: number;
+  lastError?: string;
+  dataOrigin: DataOrigin;
+  hasEncryptedCredential?: boolean;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface SslCertificateInfo {
+  valid: boolean;
+  subject?: string;
+  issuer?: string;
+  validFrom?: string;
+  validTo?: string;
+  daysRemaining?: number;
+  protocol?: string;
+  error?: string;
+}
+
+export interface MonitoringCheckRecord {
+  id: string;
+  ownerId: string;
+  integrationId: string;
+  provider: IntegrationProviderId;
+  target: string;
+  label: string;
+  ok: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  dataOrigin: DataOrigin;
+  sslValid?: boolean;
+  sslDaysRemaining?: number;
+  sslIssuer?: string;
+  sslValidTo?: string;
+  signalSummary: string;
+  errorMessage?: string;
+  recentFailureCount?: number;
+  checkedAtIso: string;
+}
+
+export type EarlyWarningCategory =
+  | 'latency_degradation'
+  | 'repeated_errors'
+  | 'ssl_expiry'
+  | 'deployment_failure'
+  | 'build_failure'
+  | 'abnormal_behavior'
+  | 'recurring_incident';
+
+export interface EarlyWarningRecord {
+  id: string;
+  ownerId: string;
+  integrationId?: string;
+  service: string;
+  category: EarlyWarningCategory;
+  severity: IncidentSeverity;
+  status: 'active' | 'acknowledged' | 'resolved';
+  title: string;
+  whatDetected: string;
+  whyItMightHappen: string;
+  supportingEvidence: string[];
+  impactIfIgnored: string;
+  whatToDoNow: string[];
+  howToPrevent: string[];
+  dataOrigin: DataOrigin;
+  dedupKey: string;
+  occurrenceCount: number;
+  lastDetectedAtIso: string;
+  resolvedAtIso?: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type NotificationChannel = 'email' | 'browser' | 'mobile_push';
+export type NotificationSeverity = 'info' | 'warning' | 'high' | 'critical' | 'recovery';
+export type NotificationDeliveryStatus =
+  | 'delivered'
+  | 'failed'
+  | 'skipped_duplicate'
+  | 'skipped_preference'
+  | 'unconfigured_channel';
+
+export interface NotificationPreferences {
+  emailEnabled: boolean;
+  browserEnabled: boolean;
+  mobilePushEnabled: boolean;
+  notifyEmail?: string;
+  minSeverity: 'warning' | 'high' | 'critical';
+  cooldownMinutes: number;
+  notifyOnRecovery: boolean;
+}
+
+export interface NotificationRecord {
+  id: string;
+  ownerId: string;
+  channel: NotificationChannel;
+  severity: NotificationSeverity;
+  title: string;
+  message: string;
+  dedupKey: string;
+  deliveryStatus: NotificationDeliveryStatus;
+  deliveryDetail?: string;
+  providerMessageId?: string;
+  relatedWarningId?: string;
+  relatedIntegrationId?: string;
+  createdAtIso: string;
+}
+

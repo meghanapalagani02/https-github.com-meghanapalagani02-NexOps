@@ -36,7 +36,7 @@ service cloud.firestore {
           'uid', 'email', 'displayName', 'photoURL', 'authProvider', 'googleProviderId',
           'emailVerified', 'role', 'accountStatus',
           'workspaceMode', 'demoSeeded', 'preferredGroqModel', 'explanationMode',
-          'onboardingCompleted', 'hindsightBankId', 'lastLoginAt', 'createdAt', 'updatedAt'
+          'onboardingCompleted', 'hindsightBankId', 'notificationPrefs', 'lastLoginAt', 'createdAt', 'updatedAt'
         ])
         && data.uid == userId
         && data.email is string && data.email.size() <= 320
@@ -53,6 +53,7 @@ service cloud.firestore {
         && (!('explanationMode' in data) || data.explanationMode in ['beginner', 'advanced'])
         && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
         && (!('hindsightBankId' in data) || (data.hindsightBankId is string && data.hindsightBankId.size() >= 3 && data.hindsightBankId.size() <= 64 && data.hindsightBankId.matches('^[a-zA-Z0-9_-]+$')))
+        && optMap(data, 'notificationPrefs')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp);
@@ -295,6 +296,150 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidProvider(val) {
+      return val in ['github', 'vercel', 'firebase', 'cloud', 'website', 'api', 'custom'];
+    }
+
+    function isValidDataOrigin(val) {
+      return val in ['live', 'historical', 'demo', 'unavailable'];
+    }
+
+    function isValidServiceIntegration(data, userId) {
+      return data.keys().hasAll(['ownerId', 'provider', 'label', 'target', 'status', 'monitoringEnabled', 'intervalMinutes', 'dataOrigin', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'provider', 'label', 'target', 'status', 'monitoringEnabled',
+          'intervalMinutes', 'permissionsGranted', 'lastVerifiedAtIso', 'lastCheckedAtIso',
+          'lastStatusCode', 'lastLatencyMs', 'lastSslDaysRemaining', 'lastError',
+          'dataOrigin', 'hasEncryptedCredential', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && isValidProvider(data.provider)
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.target is string && data.target.size() >= 1 && data.target.size() <= 500
+        && data.status in ['connected', 'error', 'revoked', 'unconfigured', 'disconnected']
+        && data.monitoringEnabled is bool
+        && data.intervalMinutes in [5, 15, 30, 60, 360]
+        && optList(data, 'permissionsGranted', 12)
+        && optStr(data, 'lastVerifiedAtIso', 64)
+        && optStr(data, 'lastCheckedAtIso', 64)
+        && (!('lastStatusCode' in data) || (data.lastStatusCode is number && data.lastStatusCode >= 100 && data.lastStatusCode <= 599))
+        && (!('lastLatencyMs' in data) || (data.lastLatencyMs is number && data.lastLatencyMs >= 0 && data.lastLatencyMs <= 120000))
+        && (!('lastSslDaysRemaining' in data) || (data.lastSslDaysRemaining is number && data.lastSslDaysRemaining >= -3650 && data.lastSslDaysRemaining <= 3650))
+        && optStr(data, 'lastError', 500)
+        && isValidDataOrigin(data.dataOrigin)
+        && (!('hasEncryptedCredential' in data) || data.hasEncryptedCredential is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonitoringCheck(data, userId) {
+      return data.keys().hasAll(['ownerId', 'integrationId', 'provider', 'target', 'label', 'ok', 'dataOrigin', 'signalSummary', 'checkedAtIso', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'integrationId', 'provider', 'target', 'label', 'ok',
+          'statusCode', 'latencyMs', 'dataOrigin', 'sslValid', 'sslDaysRemaining',
+          'sslIssuer', 'sslValidTo', 'signalSummary', 'errorMessage',
+          'recentFailureCount', 'checkedAtIso', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && data.integrationId is string && data.integrationId.size() >= 1 && data.integrationId.size() <= 128
+        && isValidProvider(data.provider)
+        && data.target is string && data.target.size() >= 1 && data.target.size() <= 500
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 120
+        && data.ok is bool
+        && (!('statusCode' in data) || (data.statusCode is number && data.statusCode >= 100 && data.statusCode <= 599))
+        && (!('latencyMs' in data) || (data.latencyMs is number && data.latencyMs >= 0 && data.latencyMs <= 120000))
+        && isValidDataOrigin(data.dataOrigin)
+        && (!('sslValid' in data) || data.sslValid is bool)
+        && (!('sslDaysRemaining' in data) || (data.sslDaysRemaining is number && data.sslDaysRemaining >= -3650 && data.sslDaysRemaining <= 3650))
+        && optStr(data, 'sslIssuer', 200)
+        && optStr(data, 'sslValidTo', 64)
+        && data.signalSummary is string && data.signalSummary.size() <= 500
+        && optStr(data, 'errorMessage', 500)
+        && (!('recentFailureCount' in data) || (data.recentFailureCount is number && data.recentFailureCount >= 0 && data.recentFailureCount <= 1000))
+        && data.checkedAtIso is string && data.checkedAtIso.size() <= 64
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEarlyWarning(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'service', 'category', 'severity', 'status', 'title',
+          'whatDetected', 'whyItMightHappen', 'supportingEvidence', 'impactIfIgnored',
+          'whatToDoNow', 'howToPrevent', 'dataOrigin', 'dedupKey',
+          'occurrenceCount', 'lastDetectedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'integrationId', 'service', 'category', 'severity', 'status',
+          'title', 'whatDetected', 'whyItMightHappen', 'supportingEvidence',
+          'impactIfIgnored', 'whatToDoNow', 'howToPrevent', 'dataOrigin',
+          'dedupKey', 'occurrenceCount', 'lastDetectedAtIso', 'resolvedAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && optStr(data, 'integrationId', 128)
+        && data['service'] is string && data['service'].size() >= 1 && data['service'].size() <= 120
+        && data.category in ['latency_degradation', 'repeated_errors', 'ssl_expiry', 'deployment_failure', 'build_failure', 'abnormal_behavior', 'recurring_incident']
+        && data.severity in ['low', 'medium', 'high', 'critical']
+        && data.status in ['active', 'acknowledged', 'resolved']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.whatDetected is string && data.whatDetected.size() <= 1000
+        && data.whyItMightHappen is string && data.whyItMightHappen.size() <= 1000
+        && optList(data, 'supportingEvidence', 12)
+        && data.impactIfIgnored is string && data.impactIfIgnored.size() <= 1000
+        && optList(data, 'whatToDoNow', 10)
+        && optList(data, 'howToPrevent', 10)
+        && isValidDataOrigin(data.dataOrigin)
+        && data.dedupKey is string && data.dedupKey.size() >= 1 && data.dedupKey.size() <= 180
+        && data.occurrenceCount is number && data.occurrenceCount >= 1 && data.occurrenceCount <= 100000
+        && data.lastDetectedAtIso is string && data.lastDetectedAtIso.size() <= 64
+        && optStr(data, 'resolvedAtIso', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, userId) {
+      return data.keys().hasAll(['ownerId', 'channel', 'severity', 'title', 'message', 'dedupKey', 'deliveryStatus', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'channel', 'severity', 'title', 'message', 'dedupKey',
+          'deliveryStatus', 'deliveryDetail', 'providerMessageId',
+          'relatedWarningId', 'relatedIntegrationId', 'createdAt'
+        ])
+        && data.ownerId == userId
+        && data.channel in ['email', 'browser', 'mobile_push']
+        && data.severity in ['info', 'warning', 'high', 'critical', 'recovery']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.message is string && data.message.size() <= 1500
+        && data.dedupKey is string && data.dedupKey.size() >= 1 && data.dedupKey.size() <= 180
+        && data.deliveryStatus in ['delivered', 'failed', 'skipped_duplicate', 'skipped_preference', 'unconfigured_channel']
+        && optStr(data, 'deliveryDetail', 400)
+        && optStr(data, 'providerMessageId', 128)
+        && optStr(data, 'relatedWarningId', 128)
+        && optStr(data, 'relatedIntegrationId', 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOAuthVaultEnvelope(data, userId, provider) {
+      return provider in ['github', 'vercel']
+        && data.keys().hasAll(['ownerId', 'provider', 'accountLabel', 'ciphertext', 'iv', 'authTag', 'keyVersion', 'connectedAtIso', 'updatedAtIso', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'provider', 'accountLabel', 'providerUserId', 'scopes',
+          'ciphertext', 'iv', 'authTag', 'keyVersion', 'expiresAtIso',
+          'connectedAtIso', 'updatedAtIso', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.provider == provider
+        && data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 160
+        && optStr(data, 'providerUserId', 128)
+        && optList(data, 'scopes', 20)
+        && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 8192
+        && data.iv is string && data.iv.size() >= 1 && data.iv.size() <= 128
+        && data.authTag is string && data.authTag.size() >= 1 && data.authTag.size() <= 128
+        && data.keyVersion is string && data.keyVersion.size() >= 1 && data.keyVersion.size() <= 40
+        && optStr(data, 'expiresAtIso', 64)
+        && data.connectedAtIso is string && data.connectedAtIso.size() <= 64
+        && data.updatedAtIso is string && data.updatedAtIso.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
     // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
@@ -321,7 +466,7 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'displayName', 'photoURL', 'authProvider', 'googleProviderId', 'emailVerified',
           'workspaceMode', 'demoSeeded', 'preferredGroqModel', 'explanationMode',
-          'onboardingCompleted', 'hindsightBankId', 'lastLoginAt', 'updatedAt'
+          'onboardingCompleted', 'hindsightBankId', 'notificationPrefs', 'lastLoginAt', 'updatedAt'
         ]);
 
       match /projects/{projectId} {
@@ -463,6 +608,83 @@ service cloud.firestore {
           && isValidActivityLog(request.resource.data, userId)
           && request.resource.data.createdAt == request.time;
         allow update, delete: if false;
+      }
+
+      match /integrations/{integrationId} {
+        allow get: if isOwner(userId) && isValidId(integrationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(integrationId)
+          && isValidServiceIntegration(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(integrationId)
+          && isValidServiceIntegration(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'label', 'target', 'status', 'monitoringEnabled', 'intervalMinutes',
+            'permissionsGranted', 'lastVerifiedAtIso', 'lastCheckedAtIso',
+            'lastStatusCode', 'lastLatencyMs', 'lastSslDaysRemaining',
+            'lastError', 'dataOrigin', 'hasEncryptedCredential', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(integrationId);
+      }
+
+      match /monitoringChecks/{checkId} {
+        allow get: if isOwner(userId) && isValidId(checkId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(checkId)
+          && isValidMonitoringCheck(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(checkId);
+      }
+
+      match /earlyWarnings/{warningId} {
+        allow get: if isOwner(userId) && isValidId(warningId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(warningId)
+          && isValidEarlyWarning(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(warningId)
+          && isValidEarlyWarning(request.resource.data, userId)
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'severity', 'whatDetected', 'whyItMightHappen',
+            'supportingEvidence', 'impactIfIgnored', 'whatToDoNow', 'howToPrevent',
+            'occurrenceCount', 'lastDetectedAtIso', 'resolvedAtIso', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(warningId);
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isOwner(userId) && isValidId(notificationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(notificationId)
+          && isValidNotification(request.resource.data, userId)
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(notificationId);
+      }
+
+      match /oauthVault/{provider} {
+        allow get: if isOwner(userId) && provider in ['github', 'vercel'];
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create, update: if isOwner(userId)
+          && provider in ['github', 'vercel']
+          && isValidOAuthVaultEnvelope(request.resource.data, userId, provider)
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(userId) && provider in ['github', 'vercel'];
       }
     }
   }

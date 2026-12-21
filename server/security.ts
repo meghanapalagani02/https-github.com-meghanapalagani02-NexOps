@@ -29,7 +29,7 @@ export function logEvent(
   if (meta) {
     for (const [key, val] of Object.entries(meta)) {
       if (val === undefined) continue;
-      if (/key|token|secret|password|authorization/i.test(key)) continue;
+      if (/key|token|secret|password|authorization|cookie|envelope|ciphertext/i.test(key)) continue;
       safeMeta[key] = typeof val === 'string' ? scrubSecrets(val).slice(0, 300) : val;
     }
   }
@@ -70,3 +70,59 @@ export function createSimpleRateLimiter(maxRequests: number, windowMs: number) {
     return { allowed: true, retryAfterSec: 0 };
   };
 }
+
+export function getRateLimiterBackend(): 'upstash-redis' | 'in-memory' {
+  const url = (process.env['UPSTASH_REDIS_REST_URL'] || '').trim();
+  const token = (process.env['UPSTASH_REDIS_REST_TOKEN'] || '').trim();
+  return url && token ? 'upstash-redis' : 'in-memory';
+}
+
+/**
+ * Serverless-friendly rate limiter: uses Upstash Redis REST pipeline when
+ * UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are configured, with a
+ * clean bounded in-memory fallback otherwise.
+ */
+export function createDistributedRateLimiter(namespace: string, maxRequests: number, windowMs: number) {
+  const memoryFallback = createSimpleRateLimiter(maxRequests, windowMs);
+  const windowSec = Math.max(1, Math.ceil(windowMs / 1000));
+
+  return async function check(key: string): Promise<{ allowed: boolean; retryAfterSec: number; backend: 'upstash-redis' | 'in-memory' }> {
+    const baseUrl = (process.env['UPSTASH_REDIS_REST_URL'] || '').trim().replace(/\/+$/, '');
+    const token = (process.env['UPSTASH_REDIS_REST_TOKEN'] || '').trim();
+    if (!baseUrl || !token) {
+      const local = memoryFallback(key);
+      return { ...local, backend: 'in-memory' };
+    }
+
+    const bucketKey = `nexops:rl:${namespace}:${key}:${Math.floor(Date.now() / windowMs)}`;
+    try {
+      const res = await fetch(`${baseUrl}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([
+          ['INCR', bucketKey],
+          ['EXPIRE', bucketKey, String(windowSec + 5)],
+        ]),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!res.ok) {
+        const local = memoryFallback(key);
+        return { ...local, backend: 'in-memory' };
+      }
+      const data = (await res.json()) as Array<{ result?: number }>;
+      const count = typeof data?.[0]?.result === 'number' ? data[0].result : 0;
+      if (count > maxRequests) {
+        const retryAfterSec = Math.max(1, Math.ceil((windowMs - (Date.now() % windowMs)) / 1000));
+        return { allowed: false, retryAfterSec, backend: 'upstash-redis' };
+      }
+      return { allowed: true, retryAfterSec: 0, backend: 'upstash-redis' };
+    } catch {
+      const local = memoryFallback(key);
+      return { ...local, backend: 'in-memory' };
+    }
+  };
+}
+

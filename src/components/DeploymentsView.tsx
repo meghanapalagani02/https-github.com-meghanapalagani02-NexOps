@@ -306,7 +306,10 @@ export function DeploymentsView({
                 <div>
                   <dt>Risk score</dt>
                   <dd>
-                    <Odometer value={`${selected.riskScore ?? 0}%`} active={inView} />
+                    <Odometer
+                      value={selected.riskScore != null ? `${selected.riskScore}/100` : '—'}
+                      active={inView}
+                    />
                   </dd>
                 </div>
                 <div>
@@ -451,7 +454,7 @@ export function DeploymentsView({
                       {d.status.replace('_', ' ')}
                     </td>
                     <td className="py-3.5 pr-4 font-[var(--mono)] text-xs">
-                      {d.riskScore != null ? `${d.riskScore}%` : '—'}
+                      {d.riskScore != null ? `${d.riskScore}/100` : '—'}
                     </td>
                     <td className="py-3.5 font-[var(--mono)] text-xs text-[#555555]">
                       {d.retainedInHindsight ? 'Retained' : 'Pending'}
@@ -701,7 +704,7 @@ export function DeploymentsView({
                     <div className="border-t border-[rgba(17,17,17,0.12)] pt-2">
                       <dt className="text-[#555555]">Status / Risk</dt>
                       <dd className="mt-0.5 font-semibold uppercase">
-                        {d.status} · {d.riskScore ?? 0}%
+                        {d.status} · {d.riskScore != null ? `${d.riskScore}/100` : 'Unscored'}
                       </dd>
                     </div>
                     <div className="border-t border-[rgba(17,17,17,0.12)] pt-2">

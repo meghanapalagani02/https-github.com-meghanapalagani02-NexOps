@@ -4,6 +4,38 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import apiApp from '../api/index.ts';
 import { resolveUserBankId } from '../server/hindsight.ts';
+import {
+  containsCredentialMaterial,
+  getIntegrationCatalog,
+  normalizeIntegrationTarget,
+  verifyIntegrationConnection,
+} from '../server/integrations.ts';
+import { calculateDaysUntil } from '../server/monitoring.ts';
+import { detectEarlyWarnings } from '../server/earlyWarning.ts';
+import {
+  dispatchEmailNotification,
+  getNotificationChannelStatus,
+  meetsSeverityThreshold,
+  shouldSkipDuplicateNotification,
+} from '../server/notifications.ts';
+import {
+  deleteUserOAuthToken,
+  decryptTokenPayload,
+  encryptTokenPayload,
+  getUserOAuthToken,
+  saveUserOAuthToken,
+} from '../server/tokenVault.ts';
+import {
+  consumeOAuthState,
+  createOAuthAuthorizationSession,
+  getOAuthCallbackUrl,
+  revokeAndDisconnectOAuth,
+} from '../server/oauth.ts';
+import {
+  clearUserScheduledTargets,
+  runScheduledMonitoringCycle,
+  syncUserScheduledTargets,
+} from '../server/scheduler.ts';
 import { analyzeProblemWithGroq } from '../server/problemAnalyzer.ts';
 import { isBlockedIpAddress, parseGitHubUrl, validatePublicHttpUrl } from '../server/problemFetcher.ts';
 import { evaluateDeterministicRisk, localRecallFromMemories } from '../server/riskEngine.ts';
@@ -379,5 +411,602 @@ test('learningTopics covers all 15 core student concepts with beginner and advan
   assert.equal(matchLearningTopic('Production pod CrashLoopBackOff with exit 137'), null);
 });
 
+test('integration catalog, target normalization, credential blocking, and unconfigured vercel check', async () => {
+  const catalog = getIntegrationCatalog();
+  const ids = catalog.map((p) => p.id);
+  for (const required of ['website', 'api', 'github', 'vercel', 'firebase', 'cloud', 'custom']) {
+    assert.ok(ids.includes(required as (typeof ids)[number]), `Missing provider ${required}`);
+  }
 
+  assert.equal(normalizeIntegrationTarget('github', 'https://github.com/vercel/next.js'), 'vercel/next.js');
+  assert.equal(normalizeIntegrationTarget('github', 'vercel/next.js.git'), 'vercel/next.js');
+
+  assert.equal(containsCredentialMaterial('https://user:pass@example.com/health'), true);
+  assert.equal(containsCredentialMaterial('https://example.com?api_key=abc123'), true);
+  assert.equal(containsCredentialMaterial('ghp_1234567890abcdef'), true);
+  assert.equal(containsCredentialMaterial('https://example.com/health'), false);
+
+  const blocked = await verifyIntegrationConnection('website', 'https://user:secret@example.com');
+  assert.equal(blocked.verified, false);
+  assert.equal(blocked.status, 'error');
+  assert.equal(blocked.target, '[REDACTED]');
+
+  const prevVercel = process.env.VERCEL_TOKEN;
+  delete process.env.VERCEL_TOKEN;
+  try {
+    const vercelCheck = await verifyIntegrationConnection('vercel', 'my-app');
+    assert.equal(vercelCheck.verified, false);
+    assert.equal(vercelCheck.status, 'unconfigured');
+    assert.equal(vercelCheck.dataOrigin, 'unavailable');
+  } finally {
+    if (prevVercel !== undefined) process.env.VERCEL_TOKEN = prevVercel;
+  }
+
+  const future = new Date(Date.now() + 10.5 * 24 * 60 * 60 * 1000).toISOString();
+  const days = calculateDaysUntil(future);
+  assert.ok(typeof days === 'number' && days >= 10 && days <= 11);
+});
+
+test('detectEarlyWarnings emits evidence-backed warnings across all signal categories', () => {
+  const now = Date.now();
+  const iso = (minsAgo: number) => new Date(now - minsAgo * 60_000).toISOString();
+
+  const result = detectEarlyWarnings({
+    checks: [
+      {
+        integrationId: 'web-1',
+        label: 'Main Site',
+        provider: 'website',
+        target: 'https://example.com',
+        ok: true,
+        statusCode: 200,
+        latencyMs: 900,
+        sslValid: true,
+        sslDaysRemaining: 5,
+        sslIssuer: "Let's Encrypt",
+        dataOrigin: 'live',
+        checkedAtIso: iso(5),
+      },
+      {
+        integrationId: 'web-1',
+        label: 'Main Site',
+        provider: 'website',
+        target: 'https://example.com',
+        ok: true,
+        statusCode: 200,
+        latencyMs: 850,
+        dataOrigin: 'live',
+        checkedAtIso: iso(15),
+      },
+      {
+        integrationId: 'web-1',
+        label: 'Main Site',
+        provider: 'website',
+        target: 'https://example.com',
+        ok: true,
+        statusCode: 200,
+        latencyMs: 250,
+        dataOrigin: 'live',
+        checkedAtIso: iso(25),
+      },
+      {
+        integrationId: 'web-1',
+        label: 'Main Site',
+        provider: 'website',
+        target: 'https://example.com',
+        ok: true,
+        statusCode: 200,
+        latencyMs: 260,
+        dataOrigin: 'live',
+        checkedAtIso: iso(35),
+      },
+      {
+        integrationId: 'api-1',
+        label: 'Orders API',
+        provider: 'api',
+        target: 'https://api.example.com/health',
+        ok: false,
+        statusCode: 503,
+        errorMessage: 'Service Unavailable',
+        dataOrigin: 'live',
+        checkedAtIso: iso(5),
+      },
+      {
+        integrationId: 'api-1',
+        label: 'Orders API',
+        provider: 'api',
+        target: 'https://api.example.com/health',
+        ok: false,
+        statusCode: 502,
+        errorMessage: 'Bad Gateway',
+        dataOrigin: 'live',
+        checkedAtIso: iso(10),
+      },
+      {
+        integrationId: 'gh-1',
+        label: 'Core Repo',
+        provider: 'github',
+        target: 'acme/core',
+        ok: true,
+        recentFailureCount: 2,
+        dataOrigin: 'live',
+        checkedAtIso: iso(5),
+      },
+    ],
+    deployments: [
+      { service: 'checkout-svc', version: 'v1.1', environment: 'production', status: 'failed' },
+      { service: 'checkout-svc', version: 'v1.2', environment: 'production', status: 'rolled_back' },
+    ],
+    incidents: [
+      { service: 'auth-svc', title: 'Token timeout', severity: 'high', status: 'open' },
+      { service: 'auth-svc', title: 'Token timeout again', severity: 'high', status: 'resolved' },
+    ],
+  });
+
+  const categories = new Set(result.warnings.map((w) => w.category));
+  assert.ok(categories.has('ssl_expiry'));
+  assert.ok(categories.has('latency_degradation'));
+  assert.ok(categories.has('repeated_errors'));
+  assert.ok(categories.has('build_failure'));
+  assert.ok(categories.has('deployment_failure'));
+  assert.ok(categories.has('recurring_incident'));
+  assert.match(result.basisNotice, /Not every problem can be predicted/i);
+
+  for (const w of result.warnings) {
+    assert.ok(w.whatDetected.length > 0);
+    assert.ok(w.whyItMightHappen.length > 0);
+    assert.ok(w.supportingEvidence.length > 0);
+    assert.ok(w.impactIfIgnored.length > 0);
+    assert.ok(w.whatToDoNow.length > 0);
+    assert.ok(w.howToPrevent.length > 0);
+  }
+});
+
+test('notification thresholds, cooldown dedup, and unconfigured email handling behave honestly', async () => {
+  assert.equal(meetsSeverityThreshold('info', { minSeverity: 'high', notifyOnRecovery: true }), false);
+  assert.equal(meetsSeverityThreshold('warning', { minSeverity: 'high', notifyOnRecovery: true }), false);
+  assert.equal(meetsSeverityThreshold('high', { minSeverity: 'high', notifyOnRecovery: true }), true);
+  assert.equal(meetsSeverityThreshold('critical', { minSeverity: 'high', notifyOnRecovery: true }), true);
+  assert.equal(meetsSeverityThreshold('recovery', { minSeverity: 'critical', notifyOnRecovery: true }), true);
+  assert.equal(meetsSeverityThreshold('recovery', { minSeverity: 'warning', notifyOnRecovery: false }), false);
+
+  const recent = [
+    {
+      dedupKey: 'ssl:web-1:critical',
+      createdAtIso: new Date(Date.now() - 5 * 60_000).toISOString(),
+      deliveryStatus: 'delivered',
+    },
+    {
+      dedupKey: 'err:api-1',
+      createdAtIso: new Date(Date.now() - 5 * 60_000).toISOString(),
+      deliveryStatus: 'unconfigured_channel',
+    },
+  ];
+  assert.equal(shouldSkipDuplicateNotification('ssl:web-1:critical', 'critical', recent, 60), true);
+  assert.equal(shouldSkipDuplicateNotification('ssl:web-1:critical', 'recovery', recent, 60), false);
+  assert.equal(shouldSkipDuplicateNotification('err:api-1', 'high', recent, 60), false);
+
+  const prevKey = process.env.RESEND_API_KEY;
+  const prevFrom = process.env.NOTIFICATION_FROM_EMAIL;
+  delete process.env.RESEND_API_KEY;
+  delete process.env.NOTIFICATION_FROM_EMAIL;
+  try {
+    const channels = getNotificationChannelStatus();
+    assert.equal(channels.email.configured, false);
+    assert.equal(channels.mobilePush.configured, false);
+
+    const res = await dispatchEmailNotification({
+      to: 'user@example.com',
+      subject: 'Test alert',
+      bodyText: 'Details',
+      severity: 'warning',
+      dedupKey: 'test:1',
+    });
+    assert.equal(res.deliveryStatus, 'unconfigured_channel');
+  } finally {
+    if (prevKey !== undefined) process.env.RESEND_API_KEY = prevKey;
+    if (prevFrom !== undefined) process.env.NOTIFICATION_FROM_EMAIL = prevFrom;
+  }
+});
+
+test('new integration, monitoring, warning, notification, and cron routes enforce auth & CRON_SECRET', async () => {
+  const server = http.createServer(apiApp);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const prevCron = process.env.CRON_SECRET;
+
+  try {
+    const protectedEndpoints: Array<{ method: string; path: string; body?: object }> = [
+      { method: 'GET', path: '/api/integrations/catalog' },
+      { method: 'POST', path: '/api/integrations/verify', body: { provider: 'website', target: 'https://example.com' } },
+      { method: 'POST', path: '/api/monitoring/check', body: { provider: 'website', target: 'https://example.com' } },
+      { method: 'POST', path: '/api/warnings/evaluate', body: { checks: [] } },
+      { method: 'GET', path: '/api/notifications/channels' },
+      { method: 'POST', path: '/api/notifications/send', body: { severity: 'warning', title: 't', body: 'b', dedupKey: 'k' } },
+    ];
+
+    for (const ep of protectedEndpoints) {
+      const res = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: ep.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${ep.method} ${ep.path}`);
+    }
+
+    delete process.env.CRON_SECRET;
+    const unsetRes = await fetch(`${baseUrl}/api/cron/monitor`);
+    assert.equal(unsetRes.status, 503);
+
+    process.env.CRON_SECRET = 'super-secret-cron-token-123';
+    const wrongRes = await fetch(`${baseUrl}/api/cron/monitor`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(wrongRes.status, 401);
+
+    const okRes = await fetch(`${baseUrl}/api/cron/monitor`, {
+      headers: { Authorization: 'Bearer super-secret-cron-token-123' },
+    });
+    assert.equal(okRes.status, 200);
+  } finally {
+    if (prevCron !== undefined) process.env.CRON_SECRET = prevCron;
+    else delete process.env.CRON_SECRET;
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+});
+
+test('encrypted OAuth token vault enforces AES-256-GCM AAD isolation across users and providers', () => {
+  const prevKey = process.env.TOKEN_ENCRYPTION_KEY;
+  process.env.TOKEN_ENCRYPTION_KEY = 'a'.repeat(64);
+  try {
+    const nowIso = new Date().toISOString();
+    const envA = encryptTokenPayload({
+      provider: 'github',
+      uid: 'uid-alice',
+      accessToken: 'gho_alice_secret_token_123456',
+      scopes: ['read:user', 'public_repo'],
+      accountLabel: '@alice',
+      connectedAtIso: nowIso,
+      updatedAtIso: nowIso,
+    });
+
+    // Envelope itself contains zero plaintext token
+    assert.doesNotMatch(JSON.stringify(envA), /gho_alice_secret_token/);
+
+    // Owner decrypts cleanly
+    const ok = decryptTokenPayload('uid-alice', 'github', envA);
+    assert.ok(ok);
+    assert.equal(ok!.accessToken, 'gho_alice_secret_token_123456');
+
+    // Cross-user decryption MUST fail (AAD bound to uid)
+    assert.equal(decryptTokenPayload('uid-bob', 'github', envA), null);
+
+    // Cross-provider decryption MUST fail (AAD bound to provider)
+    assert.equal(decryptTokenPayload('uid-alice', 'vercel', envA), null);
+
+    // Tampered ciphertext MUST fail (GCM auth tag)
+    const tampered = { ...envA, ciphertext: envA.ciphertext.slice(0, -2) + 'AA' };
+    assert.equal(decryptTokenPayload('uid-alice', 'github', tampered), null);
+  } finally {
+    if (prevKey !== undefined) process.env.TOKEN_ENCRYPTION_KEY = prevKey;
+    else delete process.env.TOKEN_ENCRYPTION_KEY;
+  }
+});
+
+test('GitHub and Vercel OAuth sessions enforce APP_URL callback, PKCE, single-use CSRF state, and revocation', async () => {
+  const prevEnv = {
+    APP_URL: process.env.APP_URL,
+    GITHUB_CLIENT_ID: process.env.GITHUB_CLIENT_ID,
+    GITHUB_CLIENT_SECRET: process.env.GITHUB_CLIENT_SECRET,
+    VERCEL_CLIENT_ID: process.env.VERCEL_CLIENT_ID,
+    VERCEL_CLIENT_SECRET: process.env.VERCEL_CLIENT_SECRET,
+    TOKEN_ENCRYPTION_KEY: process.env.TOKEN_ENCRYPTION_KEY,
+  };
+  const origFetch = globalThis.fetch;
+
+  process.env.APP_URL = 'https://nexops.example.run.app';
+  process.env.GITHUB_CLIENT_ID = 'gh-client-test';
+  process.env.GITHUB_CLIENT_SECRET = 'gh-secret-test';
+  process.env.VERCEL_CLIENT_ID = 'vc-client-test';
+  process.env.VERCEL_CLIENT_SECRET = 'vc-secret-test';
+  process.env.TOKEN_ENCRYPTION_KEY = 'b'.repeat(64);
+
+  try {
+    assert.equal(getOAuthCallbackUrl('github'), 'https://nexops.example.run.app/auth/callback/github');
+    assert.equal(getOAuthCallbackUrl('vercel'), 'https://nexops.example.run.app/auth/callback/vercel');
+
+    const gh = createOAuthAuthorizationSession('uid-alice', 'github');
+    assert.equal(gh.ok, true);
+    if (!gh.ok) throw new Error('expected ok');
+    assert.match(gh.url, /^https:\/\/github\.com\/login\/oauth\/authorize\?/);
+    assert.match(gh.url, /redirect_uri=https%3A%2F%2Fnexops\.example\.run\.app%2Fauth%2Fcallback%2Fgithub/);
+
+    // Wrong browser cookie nonce rejected
+    assert.equal(consumeOAuthState('github', gh.state, 'wrong-nonce'), null);
+    // Replay after consumption rejected (single-use)
+    const gh2 = createOAuthAuthorizationSession('uid-alice', 'github');
+    assert.equal(gh2.ok, true);
+    if (!gh2.ok) throw new Error('expected ok');
+    const consumed = consumeOAuthState('github', gh2.state, gh2.nonce);
+    assert.equal(consumed?.uid, 'uid-alice');
+    assert.equal(consumeOAuthState('github', gh2.state, gh2.nonce), null);
+
+    // Vercel includes PKCE S256
+    const vc = createOAuthAuthorizationSession('uid-bob', 'vercel');
+    assert.equal(vc.ok, true);
+    if (!vc.ok) throw new Error('expected ok');
+    assert.match(vc.url, /^https:\/\/vercel\.com\/oauth\/authorize\?/);
+    assert.match(vc.url, /code_challenge_method=S256/);
+
+    // Disconnect & upstream revocation prevents stale envelope resurrection
+    const nowIso = new Date().toISOString();
+    const ghEnvelope = saveUserOAuthToken({
+      provider: 'github',
+      uid: 'uid-revoke-test',
+      accessToken: 'gho_revoke_me_123456',
+      scopes: ['read:user'],
+      accountLabel: '@revokeuser',
+      connectedAtIso: nowIso,
+      updatedAtIso: nowIso,
+    });
+    let revokeCalledUrl = '';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      revokeCalledUrl = String(input);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+
+    const disc = await revokeAndDisconnectOAuth('uid-revoke-test', 'github', ghEnvelope);
+    assert.equal(disc.disconnected, true);
+    assert.equal(disc.revokedUpstream, true);
+    assert.match(revokeCalledUrl, /api\.github\.com\/applications\/gh-client-test\/grant/);
+    // Stale envelope cannot resurrect revoked connection
+    assert.equal(getUserOAuthToken('uid-revoke-test', 'github', ghEnvelope), null);
+    deleteUserOAuthToken('uid-revoke-test', 'github');
+  } finally {
+    globalThis.fetch = origFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+      else delete process.env[k];
+    }
+  }
+});
+
+test('monitoring probes never leak global VERCEL_TOKEN across users', async () => {
+  const prevVercel = process.env.VERCEL_TOKEN;
+  process.env.VERCEL_TOKEN = 'should-never-be-used-globally';
+  try {
+    const check = await verifyIntegrationConnection('vercel', 'my-app');
+    assert.equal(check.verified, false);
+    assert.equal(check.status, 'unconfigured');
+    assert.equal(check.dataOrigin, 'unavailable');
+  } finally {
+    if (prevVercel !== undefined) process.env.VERCEL_TOKEN = prevVercel;
+    else delete process.env.VERCEL_TOKEN;
+  }
+});
+
+test('scheduled monitoring isolates user tokens, retries transient 5xx, alerts once, and notifies recovery', async () => {
+  const uidA = 'sched-user-a';
+  const uidB = 'sched-user-b';
+  const sentEmails: Array<{ to: string; subject: string; severity: string }> = [];
+  const seenTokens: Record<string, string | undefined> = {};
+  let webCalls = 0;
+
+  clearUserScheduledTargets(uidA);
+  clearUserScheduledTargets(uidB);
+
+  const prefs = {
+    emailEnabled: true,
+    browserEnabled: false,
+    mobilePushEnabled: false,
+    minSeverity: 'warning' as const,
+    cooldownMinutes: 60,
+    notifyOnRecovery: true,
+  };
+
+  syncUserScheduledTargets(
+    uidA,
+    'alice@example.com',
+    true,
+    [
+      {
+        integrationId: 'web-a',
+        label: 'Alice Web',
+        provider: 'website',
+        target: 'https://alice.example.com',
+        intervalMinutes: 15,
+        monitoringEnabled: true,
+      },
+      {
+        integrationId: 'gh-a',
+        label: 'Alice Repo',
+        provider: 'github',
+        target: 'alice/private-app',
+        intervalMinutes: 15,
+        monitoringEnabled: true,
+      },
+    ],
+    prefs
+  );
+  syncUserScheduledTargets(
+    uidB,
+    'bob@example.com',
+    true,
+    [
+      {
+        integrationId: 'gh-b',
+        label: 'Bob Repo',
+        provider: 'github',
+        target: 'bob/private-app',
+        intervalMinutes: 15,
+        monitoringEnabled: true,
+      },
+    ],
+    prefs
+  );
+
+  const baseNow = Date.now();
+  const cycle1 = await runScheduledMonitoringCycle({
+    nowMs: baseNow,
+    force: true,
+    tokenResolver: async (uid) => ({
+      status: 'connected',
+      token: uid === uidA ? 'tok-alice' : 'tok-bob',
+    }),
+    probeFn: async (provider, target, opts) => {
+      if (provider === 'github') {
+        seenTokens[target] = opts?.userAccessToken;
+        return {
+          provider,
+          target,
+          ok: true,
+          statusCode: 200,
+          dataOrigin: 'live',
+          signalSummary: 'ok',
+          checkedAtIso: new Date(baseNow).toISOString(),
+        };
+      }
+      webCalls += 1;
+      return {
+        provider,
+        target,
+        ok: false,
+        statusCode: 503,
+        errorMessage: 'Down',
+        dataOrigin: 'live',
+        signalSummary: 'HTTP 503',
+        checkedAtIso: new Date(baseNow).toISOString(),
+      };
+    },
+    emailSender: async (p) => {
+      sentEmails.push({ to: p.to, subject: p.subject, severity: p.severity });
+      return { channel: 'email', deliveryStatus: 'delivered', deliveryDetail: 'ok' };
+    },
+  });
+
+  // Strict per-user token isolation
+  assert.equal(seenTokens['alice/private-app'], 'tok-alice');
+  assert.equal(seenTokens['bob/private-app'], 'tok-bob');
+  // Transient 503 retried once (2 calls total)
+  assert.equal(webCalls, 2);
+  assert.equal(cycle1.checkedCount, 3);
+
+  // Not-due targets skipped
+  const skipped = await runScheduledMonitoringCycle({ nowMs: baseNow + 60_000 });
+  assert.equal(skipped.checkedCount, 0);
+  assert.equal(skipped.skippedNotDueCount, 3);
+
+  // Second failure triggers early warning email to Alice ONLY
+  await runScheduledMonitoringCycle({
+    nowMs: baseNow + 16 * 60_000,
+    tokenResolver: async (uid) => ({ status: 'connected', token: uid === uidA ? 'tok-alice' : 'tok-bob' }),
+    probeFn: async (provider, target) => ({
+      provider,
+      target,
+      ok: provider !== 'website',
+      statusCode: provider === 'website' ? 503 : 200,
+      dataOrigin: 'live',
+      signalSummary: 'probe',
+      checkedAtIso: new Date(baseNow + 16 * 60_000).toISOString(),
+    }),
+    emailSender: async (p) => {
+      sentEmails.push({ to: p.to, subject: p.subject, severity: p.severity });
+      return { channel: 'email', deliveryStatus: 'delivered', deliveryDetail: 'ok' };
+    },
+  });
+  assert.equal(sentEmails.length, 1);
+  assert.equal(sentEmails[0].to, 'alice@example.com');
+
+  // Third failure within cooldown is suppressed as duplicate
+  await runScheduledMonitoringCycle({
+    nowMs: baseNow + 32 * 60_000,
+    tokenResolver: async (uid) => ({ status: 'connected', token: uid === uidA ? 'tok-alice' : 'tok-bob' }),
+    probeFn: async (provider, target) => ({
+      provider,
+      target,
+      ok: provider !== 'website',
+      statusCode: provider === 'website' ? 503 : 200,
+      dataOrigin: 'live',
+      signalSummary: 'probe',
+      checkedAtIso: new Date(baseNow + 32 * 60_000).toISOString(),
+    }),
+    emailSender: async (p) => {
+      sentEmails.push({ to: p.to, subject: p.subject, severity: p.severity });
+      return { channel: 'email', deliveryStatus: 'delivered', deliveryDetail: 'ok' };
+    },
+  });
+  assert.equal(sentEmails.length, 1);
+
+  // Recovery sends recovery notification
+  const rec = await runScheduledMonitoringCycle({
+    nowMs: baseNow + 48 * 60_000,
+    tokenResolver: async (uid) => ({ status: 'connected', token: uid === uidA ? 'tok-alice' : 'tok-bob' }),
+    probeFn: async (provider, target) => ({
+      provider,
+      target,
+      ok: true,
+      statusCode: 200,
+      dataOrigin: 'live',
+      signalSummary: 'recovered',
+      checkedAtIso: new Date(baseNow + 48 * 60_000).toISOString(),
+    }),
+    emailSender: async (p) => {
+      sentEmails.push({ to: p.to, subject: p.subject, severity: p.severity });
+      return { channel: 'email', deliveryStatus: 'delivered', deliveryDetail: 'ok' };
+    },
+  });
+  assert.equal(rec.recoveredCount, 1);
+  assert.equal(sentEmails.length, 2);
+  assert.equal(sentEmails[1].severity, 'recovery');
+
+  clearUserScheduledTargets(uidA);
+  clearUserScheduledTargets(uidB);
+});
+
+test('new OAuth and schedule API routes enforce auth and callback CSRF state rejection', async () => {
+  const server = http.createServer(apiApp);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const authRequired: Array<{ method: string; path: string; body?: object }> = [
+      { method: 'GET', path: '/api/oauth/connections' },
+      { method: 'POST', path: '/api/oauth/connections/sync', body: {} },
+      { method: 'POST', path: '/api/oauth/github/start', body: {} },
+      { method: 'POST', path: '/api/oauth/vercel/start', body: {} },
+      { method: 'GET', path: '/api/oauth/github/envelope' },
+      { method: 'POST', path: '/api/oauth/github/disconnect', body: {} },
+      { method: 'POST', path: '/api/monitoring/schedule/sync', body: { targets: [], preferences: {} } },
+      { method: 'GET', path: '/api/monitoring/schedule/status' },
+    ];
+    for (const ep of authRequired) {
+      const res = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: ep.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${ep.method} ${ep.path}`);
+    }
+
+    for (const path of [
+      '/auth/callback/github?code=fake&state=bad',
+      '/auth/callback/github/?code=fake&state=bad',
+      '/auth/callback/vercel?code=fake&state=bad',
+      '/auth/callback/vercel/?code=fake&state=bad',
+    ]) {
+      const cb = await fetch(`${baseUrl}${path}`);
+      assert.equal(cb.status, 400);
+      const html = await cb.text();
+      assert.match(html, /OAUTH_AUTH_ERROR/);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+});
 
