@@ -52,8 +52,11 @@ Configure these in **Vercel → Project Settings → Environment Variables** (or
 | `ALLOWED_ORIGINS` | Optional | Comma-separated trusted origins only if hosting frontend and API on separate domains |
 | `APP_URL` | Optional | Your public HTTPS deployment URL (e.g. `https://your-app.vercel.app`) |
 | `VITE_API_BASE_URL` | Optional | Leave empty for standard same-origin Vercel deployment |
+| `CRON_SECRET` | For scheduled monitoring | Protects `GET /api/cron/monitor` (returns `503` if unset, `401` on mismatch) |
 
 > **Firebase Auth Setup Note:** After deploying to Vercel, open Firebase Console → **Authentication** → **Settings** → **Authorized domains** and add your Vercel domain (e.g. `your-app.vercel.app`) and any custom domain — otherwise Google Sign-In will fail with `auth/unauthorized-domain`. Also ensure **Email/Password** is enabled under **Sign-in method** if using email login/signup.
+
+> **Scheduled Monitoring Note (Vercel Hobby):** `vercel.json` configures `GET /api/cron/monitor` with `"schedule": "0 0 * * *"` (**once daily at 00:00 UTC**) to comply with the Vercel Hobby plan. Frequent automated checks (e.g. every 15 minutes) are **not** available via Vercel Hobby Cron; shorter per-target intervals only run automatically on a persistent Node server (`server.ts`, ticking every 5 minutes by default when `ENABLE_BACKGROUND_MONITOR` is not `false`). Because serverless deployments keep the schedule registry in memory, cold starts clear registered targets until signed-in users open a session and re-sync. Manual user-triggered checks remain available anytime.
 
 ---
 
@@ -62,6 +65,7 @@ Configure these in **Vercel → Project Settings → Environment Variables** (or
 - **Framework Preset:** Vite
 - **Build Command:** `npm run build`
 - **Output Directory:** `dist`
+- **Vercel Cron:** `GET /api/cron/monitor` runs once daily (`0 0 * * *` UTC) and requires `CRON_SECRET`.
 - **Separate Backend Host Needed?** **No.** All `/api/*` endpoints are stateless and run directly on Vercel via `api/index.ts`. (Note: `vercel.json` requests `maxDuration: 60` for slower combined URL fetch + Hindsight + Groq calls in Problem Analyzer; plans with shorter serverless timeout limits may time out on slow external sites.)
 
 ### Steps
